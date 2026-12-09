@@ -46,6 +46,9 @@ type Watcher struct {
 	// metaStates caches per-terminal session-JSONL meta (role/model/effort)
 	// so unchanged files never re-read and remote resolves throttle.
 	metaStates map[string]*sessionMetaState
+	// devinStates caches per-terminal devin session resolution (session id
+	// stable per foreground pid, model re-read on a TTL).
+	devinStates map[string]*devinMetaState
 	// records is the live terminal store fed by `hc events` — the core's
 	// own inventory primitive. While streamLive, polls read these full
 	// records (labels, foreground, status) instead of per-terminal `hc get`.
@@ -539,6 +542,14 @@ func (w *Watcher) poll(ctx context.Context) {
 			}
 			if role == "" {
 				role = "default"
+			}
+		}
+		if a.Agent == "devin" {
+			// Devin embeds the thinking tier in the model id and keeps the
+			// live model in its session store — no argv flags exist, so the
+			// lock-file + SQLite resolve is the only source.
+			if dmodel, deffort := w.devinMetaFor(ctx, a.TerminalID, full); dmodel != "" {
+				model, effort = dmodel, deffort
 			}
 		}
 		a.AgentRole = role

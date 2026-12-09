@@ -248,6 +248,16 @@
   the read IS the remote RPC, so skipping is the only throttle that
   works. `hcMetaRemoteRefresh` is 300s: `hc exec --on` round-trips are
   amortized, model chips change rarely.
+- **Devin model/effort chips** (v1.0.58+): `internal/hc/devinmeta.go`
+  resolves devin terminals like omp's JSONL scan but against Devin's own
+  store: `session_locks/<id>.lock` holds the acp child's pid (parent = the
+  foreground `devin` TUI), the live model rides the `model` column of
+  `~/.local/share/devin/cli/sessions.db` (sqlite3 `-readonly`, WAL-safe),
+  and the thinking tier is part of the model id (`swe-2-1-medium` → model
+  `swe-2-1`, effort `medium`; `-lightning` stripped, `xhigh` matched
+  before `high`). No separate persisted thinking level exists. Remote
+  machines take the one-round-trip `hc exec --on` shell mirror; unresolvable
+  terminals simply show no chips.
 - **Two v1.0.50 hc-lane fixes** (2026-11-04, commit `540cc31`):
   - **Observer emu must use the pane's REAL dims** — `spawn()` built
     the grid with `max(rows, styledDefaultRows)`, so any pane shorter
