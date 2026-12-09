@@ -28,6 +28,7 @@ var defaultCandidates = []Profile{
 	{ID: "opencode", Label: "OpenCode", Kind: "opencode"},
 	{ID: "pi", Label: "Pi", Kind: "pi"},
 	{ID: "omp", Label: "Oh My Pi", Kind: "omp"},
+	{ID: "devin", Label: "Devin", Kind: "devin"},
 	{ID: "kimi", Label: "Kimi", Kind: "kimi"},
 	{ID: "hermes", Label: "Hermes", Kind: "hermes"},
 }
