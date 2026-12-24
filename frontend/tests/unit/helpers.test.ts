@@ -390,6 +390,33 @@ describe('terminal rendering', () => {
     expect(followed.rows[1].text).toBe('next line');
   });
 
+  it('fits a right-aligned stat on one row instead of wrapping its padding', () => {
+    const source = `  \x1b[36mReading files\x1b[0m${' '.repeat(140)}\x1b[2m173.0 tok/s\x1b[0m`;
+    const { rows } = renderTerminalContent(source, 'ansi', true, false, 48);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].columns).toBe(48);
+    expect(rows[0].text).toMatch(/^ {2}Reading files +173\.0 tok\/s$/u);
+    expect(rows[0].html).toContain('opacity:0.7');
+  });
+
+  it('sails the working boat across the phone on two rows at every position', () => {
+    const width = 177;
+    const starts: number[] = [];
+    for (let hull = 0; hull <= width - 4; hull += 1) {
+      const waves = '~~~-'.repeat(50);
+      const sea = `\x1b[34m${waves.slice(0, hull)}\x1b[33m\\__/\x1b[34m${waves.slice(hull + 4, width)}\x1b[0m`;
+      const { rows } = renderTerminalContent(`${' '.repeat(hull + 1)}\x1b[33m<|\x1b[0m\n${sea}`, 'ansi', true, false, 48);
+      expect(rows).toHaveLength(2);
+      expect(rows[1].columns).toBe(48);
+      const start = rows[1].text.indexOf('\\__/');
+      expect(rows[0].text.indexOf('<|')).toBe(start + 1);
+      starts.push(start);
+    }
+    expect(starts[0]).toBe(0);
+    expect(starts.at(-1)).toBe(44);
+    expect(starts).toEqual([...starts].sort((left, right) => left - right));
+  });
+
   it('carries active styles across word-boundary wraps', () => {
     const source = '\x1b[1;31mred one two\x1b[22m three\x1b[39m four five six';
     const rendered = renderTerminalContent(source, 'ansi', true, true, 8);

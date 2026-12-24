@@ -646,6 +646,10 @@ textarea { min-height: 6.5rem; resize: vertical; }
 :root[data-interface-size='regular'] .send-stack { flex-direction: column; }
 :root[data-interface-size='large'] .attach-stack { flex-direction: column; }
 :root[data-interface-size='large'] .send-stack { flex-direction: column; }
+/* An empty, unfocused prompt has no use for width: lay the icons in one row
+   and give the saved height back to the terminal. Keyed on the textarea, not
+   :focus-within, so pressing an icon never moves it under the finger. */
+.term-input:not(:has(textarea:focus)):not(:has(.composer-field.has-text)) :is(.attach-stack, .send-stack) { flex-direction: row; }
 .attach-stack .button-icon, .send-stack .button-icon { height: 2.2rem; min-height: 2.2rem; width: 2.2rem; }
 .attach-stack .button-symbol, .send-stack .button-symbol { height: 1.15rem; width: 1.15rem; }
 /* The turns live in their own box so a ResizeObserver can watch the height of
@@ -1384,6 +1388,10 @@ body[data-view='history'] .header-title > span { align-self: flex-start; font-si
 /* Type / Wrap / Copy / Speak overlay: icon-only buttons in a horizontal row
    pinned top-center so they shade the least terminal text at every size. */
 .terminal-copy { display: flex; flex-direction: row; gap: .3rem; justify-content: center; padding: .2rem .5rem; position: absolute; right: 0; left: 0; top: 0; z-index: 2; }
+.terminal-copy { pointer-events: none; transition: opacity .16s ease-out; }
+.terminal-copy .button { pointer-events: auto; }
+.terminal-copy.reading { opacity: 0; }
+.terminal-copy.reading .button { pointer-events: none; }
 .terminal-copy .button { min-width: 0; font-size: 0; padding: .4rem .6rem; }
 .terminal-copy .button .action-symbol, .terminal-copy .button .button-symbol { display: inline-block; height: 1.15rem; width: 1.15rem; }
 :root[data-interface-size='regular'] body[data-view='terminal'] .app-shell,

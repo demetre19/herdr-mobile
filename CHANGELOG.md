@@ -4,6 +4,24 @@ Notable user-facing changes to Herdr Mobile Relay are documented here. The
 project follows [Semantic Versioning](https://semver.org/).
 
 
+## [1.0.59] - 2026-12-24 (fork: demetre19/herdr-mobile)
+
+### Fixed
+
+- The agent's live area (boat, status bar, input box, TODO tree) no longer
+  appears two or three times in a terminal, over the text you want to read.
+- Long sessions keep their newest history instead of freezing on the oldest,
+  and busy terminals keep updating instead of holding an old frame.
+- The boat takes two rows on a phone instead of five, and right-aligned stats
+  and input-box edges no longer wrap into runs of blank rows.
+- A tap close to the bottom no longer pulls the view back down.
+
+### Changed
+
+- Streaming redraws only the lines that changed, for smoother scrolling.
+- The empty prompt is one row tall; it grows when you tap it.
+- The floating terminal buttons fade while you scroll through history.
+
 ## [1.0.31] - 2026-10-28 (fork: demetre19/herdr-mobile)
 
 ### Fixed

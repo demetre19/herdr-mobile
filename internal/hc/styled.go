@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -86,7 +87,8 @@ func colorParam(c, base int) string {
 }
 
 type vtCell struct {
-	ch   rune // 0 = blank
+	ch   rune   // 0 = blank
+	comb string // zero-width marks attached to ch (accents, VS16, ZWJ)
 	attr vtAttr
 	wide bool // continuation cell of a double-width rune
 }
@@ -103,7 +105,9 @@ type vtEmu struct {
 	savedRow, savedCol   int
 	savedAttr            vtAttr
 	savedWrap            bool
+	noWrap               bool // DECAWM off: overlong rows clip at the last column
 	inSync               bool
+	sawSync              bool // the app brackets its repaints, so the grid is coherent between them
 	syncBuf              []byte
 	pending              []byte
 	// inAlt marks the alternate screen buffer active. The TUI draws on
@@ -127,18 +131,7 @@ func RenderVT(data []byte, cols, rows, scrollbackLines int) string {
 			cols, rows = c, r
 		}
 	}
-	if cols <= 0 {
-		cols = styledDefaultCols
-	}
-	if rows <= 0 {
-		rows = styledDefaultRows
-	}
-	e := &vtEmu{cols: cols, rows: rows, marginBot: rows - 1, scrollCap: scrollbackLines}
-	e.attr.fg, e.attr.bg = -1, -1
-	e.grid = make([][]vtCell, rows)
-	for i := range e.grid {
-		e.grid[i] = make([]vtCell, cols)
-	}
+	e := newEmu(cols, rows, scrollbackLines)
 	e.feed(data)
 	e.flushSync() // a one-shot capture that ends inside a bracket still renders
 	return e.serialize()
@@ -148,7 +141,7 @@ func RenderVT(data []byte, cols, rows, scrollbackLines int) string {
 // the replay (`ESC[8;rows;cols t`, DEC window-manipulation report).
 func styledReportedSize(data []byte) (cols, rows int) {
 	marker := []byte("\x1b[8;")
-	for i := bytes0Index(data, marker); i >= 0; {
+	for i := bytes.Index(data, marker); i >= 0; {
 		j := i + len(marker)
 		r, c, k := 0, 0, j
 		for k < len(data) && data[k] >= '0' && data[k] <= '9' {
@@ -166,7 +159,7 @@ func styledReportedSize(data []byte) (cols, rows int) {
 		if k < len(data) && data[k] == 't' && r > 0 && c > 0 {
 			return c, r
 		}
-		i = bytes0Index(data[j:], marker)
+		i = bytes.Index(data[j:], marker)
 		if i >= 0 {
 			i += j
 		}
@@ -174,23 +167,18 @@ func styledReportedSize(data []byte) (cols, rows int) {
 	return 0, 0
 }
 
-func bytes0Index(data, sep []byte) int {
-	for i := range len(data) - len(sep) + 1 {
-		if bytes.Equal(data[i:i+len(sep)], sep) {
-			return i
-		}
-	}
-	return -1
-}
+// blank is an erased cell: it keeps the current background and nothing else.
+func (e *vtEmu) blank() vtCell { return vtCell{attr: vtAttr{fg: -1, bg: e.attr.bg}} }
 
-func (e *vtEmu) blank() vtCell { return vtCell{attr: e.attr} }
-
-// privateMode handles ?-prefixed DEC private modes that affect the
-// rendered grid — currently just the alternate screen buffer
+// privateMode handles the ?-prefixed DEC private modes that affect the
+// rendered grid: autowrap (7) and the alternate screen buffer
 // (47/1047/1049). Everything else stays grid-neutral.
 func (e *vtEmu) privateMode(set bool, nums []int) {
 	for _, m := range nums {
 		switch m {
+		case 7:
+			e.noWrap = !set
+			e.wrapPend = false
 		case 47, 1047, 1049:
 			if set {
 				e.altEnter()
@@ -242,14 +230,14 @@ func (e *vtEmu) altExit() {
 }
 
 // Synced-output (DEC ?2026) handling: full-screen apps wrap every repaint
-// in CSI ?2026l … CSI ?2026h so the display never shows a torn frame. The
+// in CSI ?2026h … CSI ?2026l so the display never shows a torn frame. The
 // relay snapshots the grid between watch ticks, so torn states are its
 // ONLY problem — the phone never sees the stream. Buffer everything
 // inside the bracket and apply atomically at end-sync; serialize then
 // always sees a coherent repaint.
 var (
-	syncBegin = []byte("\x1b[?2026l")
-	syncEnd   = []byte("\x1b[?2026h")
+	syncBegin = []byte("\x1b[?2026h")
+	syncEnd   = []byte("\x1b[?2026l")
 )
 
 const syncBufferMax = 256 << 10
@@ -258,17 +246,26 @@ const syncBufferMax = 256 << 10
 // sync bracket is open accumulate in syncBuf; sequences split across
 // chunks park in pending until the rest arrives.
 func (e *vtEmu) feed(data []byte) {
+	if !e.inSync && len(e.pending) > 0 {
+		// The parked tail may be the first half of a sync marker.
+		data = append(e.pending, data...)
+		e.pending = nil
+	}
 	for len(data) > 0 {
 		if e.inSync {
-			if i := bytes0Index(data, syncEnd); i >= 0 {
-				e.syncBuf = append(e.syncBuf, data[:i]...)
-				data = data[i+len(syncEnd):]
-				e.inSync = false
-				buf := e.syncBuf
+			// Search across the previous chunk's tail: the end marker
+			// itself can be split between two chunks.
+			from := max(0, len(e.syncBuf)-len(syncEnd)+1)
+			held := len(e.syncBuf)
+			e.syncBuf = append(e.syncBuf, data...)
+			if i := bytes.Index(e.syncBuf[from:], syncEnd); i >= 0 {
+				buf := e.syncBuf[:from+i]
+				data = data[from+i+len(syncEnd)-held:]
 				e.syncBuf = nil
+				e.inSync = false
+				e.sawSync = true
 				e.feedRaw(buf)
 			} else {
-				e.syncBuf = append(e.syncBuf, data...)
 				if len(e.syncBuf) > syncBufferMax {
 					buf := e.syncBuf
 					e.syncBuf = nil
@@ -279,7 +276,7 @@ func (e *vtEmu) feed(data []byte) {
 			}
 			continue
 		}
-		i := bytes0Index(data, syncBegin)
+		i := bytes.Index(data, syncBegin)
 		if i < 0 {
 			e.feedRaw(data)
 			return
@@ -414,20 +411,25 @@ func (e *vtEmu) escape(data []byte, i int) int {
 func (e *vtEmu) reset() {
 	for r := range e.grid {
 		for c := range e.grid[r] {
-			e.grid[r][c] = vtCell{}
+			e.grid[r][c] = vtCell{attr: vtAttr{fg: -1, bg: -1}}
 		}
 	}
 	e.row, e.col = 0, 0
 	e.attr = vtAttr{fg: -1, bg: -1}
 	e.marginTop, e.marginBot = 0, e.rows-1
 	e.wrapPend = false
+	e.noWrap = false
 }
 
 // csi parses params + final byte starting at i (just past "ESC[" / 0x9b).
 func (e *vtEmu) csi(data []byte, i int) int {
 	start := i
+	// 0x3c-0x3f (< = > ?) mark a private sequence. All four must be
+	// recognized: read as plain CSI, the kitty-keyboard ESC[=5;1u becomes
+	// "restore cursor" and every relative repaint after it lands at the
+	// top of the screen — a second copy of the app's live region.
 	priv := byte(0)
-	if i < len(data) && (data[i] == '?' || data[i] == '>' || data[i] == '!' || data[i] == ' ') {
+	if i < len(data) && data[i] >= '<' && data[i] <= '?' {
 		priv = data[i]
 		i++
 	}
@@ -436,6 +438,7 @@ func (e *vtEmu) csi(data []byte, i int) int {
 		i++
 	}
 	params := string(data[pStart:i])
+	interStart := i
 	for i < len(data) && data[i] >= 0x20 && data[i] <= 0x2f {
 		i++
 	}
@@ -449,12 +452,12 @@ func (e *vtEmu) csi(data []byte, i int) int {
 		return max(start+1, i)
 	}
 	final := data[i]
+	intermediate := i > interStart
 	i++
-	if priv == '?' || priv == '>' {
-		// Mode sets, XTMODKEYS, probes — none affect the rendered grid,
-		// except the alternate screen: a TUI draws on a separate buffer
-		// we must swap in and out, not blend into the main grid.
-		if priv == '?' && (final == 'h' || final == 'l') {
+	if priv != 0 || intermediate {
+		// Mode sets, XTMODKEYS, keyboard protocols, probes, DECSTR — none
+		// affect the rendered grid except the modes privateMode handles.
+		if priv == '?' && !intermediate && (final == 'h' || final == 'l') {
 			e.privateMode(final == 'h', parseNums(params))
 		}
 		return i
@@ -644,34 +647,75 @@ func (e *vtEmu) extColor(nums []int, i int, fg bool) int {
 }
 
 func (e *vtEmu) putRune(r rune) {
-	if r < 0x20 && r != '\t' {
-		return
-	}
-	if e.wrapPend {
-		e.col = 0
-		e.lineFeed()
-	}
 	w := runeWidth(r)
 	if w == 0 {
+		e.attachMark(r)
 		return
 	}
-	if e.col+w > e.cols {
-		e.col = 0
-		e.lineFeed()
+	if e.wrapPend || e.col+w > e.cols {
+		if e.noWrap {
+			e.col = max(0, e.cols-w)
+		} else {
+			e.col = 0
+			e.lineFeed()
+		}
 	}
 	e.grid[e.row][e.col] = vtCell{ch: r, attr: e.attr}
 	if w == 2 && e.col+1 < e.cols {
 		e.grid[e.row][e.col+1] = vtCell{attr: e.attr, wide: true}
 	}
-	if e.col+1 >= e.cols {
-		e.wrapPend = true
-	} else {
-		e.col += w
-		e.wrapPend = false
+	if e.col+w >= e.cols {
+		e.col = e.cols - 1
+		e.wrapPend = !e.noWrap
+		return
+	}
+	e.col += w
+	e.wrapPend = false
+}
+
+// attachMark hangs a zero-width rune on the glyph just written.
+func (e *vtEmu) attachMark(r rune) {
+	c := e.col - 1
+	if e.wrapPend || (e.noWrap && e.col == e.cols-1 && e.grid[e.row][e.col].ch != 0) {
+		c = e.col
+	}
+	if c > 0 && e.grid[e.row][c].wide {
+		c--
+	}
+	if c >= 0 && e.grid[e.row][c].ch != 0 {
+		e.grid[e.row][c].comb += string(r)
 	}
 }
 
+// wideBMP lists the double-width runs below the CJK blocks: symbols with
+// default emoji presentation.
+var wideBMP = &unicode.RangeTable{R16: []unicode.Range16{
+	{Lo: 0x231a, Hi: 0x231b, Stride: 1}, {Lo: 0x23e9, Hi: 0x23ec, Stride: 1},
+	{Lo: 0x23f0, Hi: 0x23f0, Stride: 1}, {Lo: 0x23f3, Hi: 0x23f3, Stride: 1},
+	{Lo: 0x25fd, Hi: 0x25fe, Stride: 1}, {Lo: 0x2614, Hi: 0x2615, Stride: 1},
+	{Lo: 0x2648, Hi: 0x2653, Stride: 1}, {Lo: 0x267f, Hi: 0x267f, Stride: 1},
+	{Lo: 0x2693, Hi: 0x2693, Stride: 1}, {Lo: 0x26a1, Hi: 0x26a1, Stride: 1},
+	{Lo: 0x26aa, Hi: 0x26ab, Stride: 1}, {Lo: 0x26bd, Hi: 0x26be, Stride: 1},
+	{Lo: 0x26c4, Hi: 0x26c5, Stride: 1}, {Lo: 0x26ce, Hi: 0x26ce, Stride: 1},
+	{Lo: 0x26d4, Hi: 0x26d4, Stride: 1}, {Lo: 0x26ea, Hi: 0x26ea, Stride: 1},
+	{Lo: 0x26f2, Hi: 0x26f3, Stride: 1}, {Lo: 0x26f5, Hi: 0x26f5, Stride: 1},
+	{Lo: 0x26fa, Hi: 0x26fa, Stride: 1}, {Lo: 0x26fd, Hi: 0x26fd, Stride: 1},
+	{Lo: 0x2705, Hi: 0x2705, Stride: 1}, {Lo: 0x270a, Hi: 0x270b, Stride: 1},
+	{Lo: 0x2728, Hi: 0x2728, Stride: 1}, {Lo: 0x274c, Hi: 0x274c, Stride: 1},
+	{Lo: 0x274e, Hi: 0x274e, Stride: 1}, {Lo: 0x2753, Hi: 0x2755, Stride: 1},
+	{Lo: 0x2757, Hi: 0x2757, Stride: 1}, {Lo: 0x2795, Hi: 0x2797, Stride: 1},
+	{Lo: 0x27b0, Hi: 0x27b0, Stride: 1}, {Lo: 0x27bf, Hi: 0x27bf, Stride: 1},
+	{Lo: 0x2b1b, Hi: 0x2b1c, Stride: 1}, {Lo: 0x2b50, Hi: 0x2b50, Stride: 1},
+	{Lo: 0x2b55, Hi: 0x2b55, Stride: 1},
+}}
+
 func runeWidth(r rune) int {
+	if r < 0x300 {
+		return 1
+	}
+	if unicode.In(r, unicode.Mn, unicode.Me, unicode.Cf) {
+		return 0
+	}
 	if r >= 0x1100 && (r <= 0x115f ||
 		(r >= 0x2e80 && r <= 0x9fff) ||
 		(r >= 0xa000 && r <= 0xa4cf) ||
@@ -679,7 +723,9 @@ func runeWidth(r rune) int {
 		(r >= 0xf900 && r <= 0xfaff) ||
 		(r >= 0xfe30 && r <= 0xfe6f) ||
 		(r >= 0xff00 && r <= 0xff60) ||
-		(r >= 0x1f300 && r <= 0x1faff)) {
+		(r >= 0x1f300 && r <= 0x1faff) ||
+		(r >= 0x20000 && r <= 0x3fffd) ||
+		unicode.Is(wideBMP, r)) {
 		return 2
 	}
 	return 1
@@ -725,10 +771,15 @@ func (e *vtEmu) scrollUp(n int) {
 		// Scrollback is shared across main/alt like `hc read`'s linear
 		// model: the OMP TUI's scrolled log IS the history the phone
 		// reads back. Alt transitions only save/restore the grid.
-		if e.marginTop == 0 && len(e.scrollback) < e.scrollCap {
-			cp := make([]vtCell, e.cols)
-			copy(cp, e.grid[e.marginTop])
-			e.scrollback = append(e.scrollback, cp)
+		if e.marginTop == 0 && e.scrollCap > 0 {
+			// The row leaves the grid for good, so it moves uncopied. A
+			// full buffer drops its OLDEST row: refusing the new one would
+			// freeze history and open a gap above the live screen.
+			e.scrollback = append(e.scrollback, e.grid[0])
+			if over := len(e.scrollback) - e.scrollCap; over > 0 {
+				clear(e.scrollback[:over])
+				e.scrollback = e.scrollback[over:]
+			}
 		}
 		copy(e.grid[e.marginTop:e.marginBot], e.grid[e.marginTop+1:e.marginBot+1])
 		e.grid[e.marginBot] = e.freshRow()
@@ -816,12 +867,7 @@ func (e *vtEmu) eraseDisplay(mode int) {
 				e.grid[r][c] = e.blank()
 			}
 		}
-	default: // 3 — xterm clears the scrollback too
-		for r := range e.grid {
-			for c := range e.grid[r] {
-				e.grid[r][c] = e.blank()
-			}
-		}
+	default: // 3 — xterm clears the scrollback and leaves the screen alone
 		e.scrollback = nil
 	}
 }
@@ -869,6 +915,7 @@ func (e *vtEmu) serialize() string {
 				out.WriteByte(' ')
 			} else {
 				out.WriteRune(cell.ch)
+				out.WriteString(cell.comb)
 			}
 		}
 	}
@@ -890,7 +937,13 @@ func (e *vtEmu) serialize() string {
 	for start < len(all) && rowEmpty(all[start]) {
 		start++
 	}
-	for r := start; r < len(all); r++ {
+	// Unpainted rows under the app's last line are not output either: they
+	// would push the live edge up from the phone's bottom pin.
+	end := len(all)
+	for end > start && rowEmpty(all[end-1]) {
+		end--
+	}
+	for r := start; r < end; r++ {
 		emit(all[r])
 	}
 	return out.String()

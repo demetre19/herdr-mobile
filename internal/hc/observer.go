@@ -35,9 +35,9 @@ const (
 	// the app finished repainting. Snapshots taken mid-burst serialize a
 	// torn grid — half old half new — which the phone renders as a jump.
 	observerQuiet = 40 * time.Millisecond
-	// observerQuietMax bounds how long a read waits for quiet before
-	// serving the last coherent frame anyway (or a torn one on the very
-	// first paint).
+	// observerQuietMax bounds how long a read waits for coherence before
+	// serving the grid as it stands. An open sync bracket is not in the
+	// grid yet, so even that frame is only torn for unbracketed apps.
 	observerQuietMax = 150 * time.Millisecond
 	// observerMaxConcurrent bounds live attaches: `hc attach` on a busy
 	// pane costs ~1 core while held, so N watched panes must never burn N
@@ -232,49 +232,34 @@ func (o *AttachObserver) touch() {
 	o.mu.Unlock()
 }
 
-// snapshot returns the terminal's coherent frame. While the attach stream
-// is mid-burst it waits for the repaint to settle (observerQuiet of feed
-// silence), then serializes once and caches — reads between quiet windows
-// serve the cached coherent frame instead of a torn mid-repaint grid.
+// snapshot returns the terminal's coherent frame. An app that brackets its
+// repaints (DEC 2026) leaves the grid coherent whenever no bracket is open,
+// so its frames serve at once, however busy the pane is. For everything else
+// coherence is inferred from observerQuiet of feed silence, bounded by
+// observerQuietMax.
 func (o *AttachObserver) snapshot() string {
 	deadline := time.Now().Add(observerQuietMax)
 	for {
 		o.mu.Lock()
-		quiet := o.emu != nil && time.Since(o.lastFeed) >= observerQuiet
-		if quiet && o.snap != "" && !o.lastSnapAt.Before(o.lastFeed) {
+		if o.snap != "" && !o.lastSnapAt.Before(o.lastFeed) {
 			s := o.snap
 			o.mu.Unlock()
 			return s
 		}
-		if quiet {
-			// Quiet = repaint done: drain any held sync region so the
-			// serialized frame includes it — an app that opens ?2026 and
-			// never closes must not starve the grid to blank.
+		expired := !time.Now().Before(deadline)
+		coherent := !o.emu.inSync && (o.emu.sawSync || time.Since(o.lastFeed) >= observerQuiet)
+		// A bracket that never closes must not starve the reader: drain it
+		// once the stream has gone silent, or when nothing was ever served.
+		if o.emu.inSync && expired && (o.snap == "" || time.Since(o.lastFeed) >= observerQuietMax) {
 			o.emu.flushSync()
+		}
+		if coherent || expired {
 			s := o.emu.serialize()
 			o.snap, o.lastSnapAt = s, time.Now()
 			o.mu.Unlock()
 			return s
 		}
-		// Not quiet yet. If we already have a coherent frame and the wait
-		// budget is spent, serve it rather than block the read.
-		if o.snap != "" && time.Now().After(deadline) {
-			s := o.snap
-			o.mu.Unlock()
-			return s
-		}
 		o.mu.Unlock()
-		if time.Now().After(deadline) {
-			// First paint still mid-burst and no cache: drain any held
-			// sync region and serialize whatever exists — a torn frame
-			// beats an empty one; the next quiet window restores
-			// coherence.
-			o.mu.Lock()
-			o.emu.flushSync()
-			s := o.emu.serialize()
-			o.mu.Unlock()
-			return s
-		}
 		time.Sleep(8 * time.Millisecond)
 	}
 }
@@ -316,7 +301,7 @@ func newEmu(cols, rows, scrollCap int) *vtEmu {
 	emu.attr.fg, emu.attr.bg = -1, -1
 	emu.grid = make([][]vtCell, emu.rows)
 	for i := range emu.grid {
-		emu.grid[i] = make([]vtCell, emu.cols)
+		emu.grid[i] = emu.freshRow()
 	}
 	emu.scrollCap = scrollCap
 	return emu
@@ -386,16 +371,7 @@ func (o *AttachObserver) pump(cmd *exec.Cmd, stdout io.Reader, emu *vtEmu) {
 			// over, which beats rendering at stale dims.
 			if c2, r2 := styledReportedSize(chunk); c2 > 0 && r2 > 0 &&
 				(c2 != emu.cols || r2 != emu.rows) {
-				emu.cols, emu.rows = c2, r2
-				emu.marginTop, emu.marginBot = 0, r2-1
-				emu.grid = make([][]vtCell, r2)
-				for i := range emu.grid {
-					emu.grid[i] = make([]vtCell, c2)
-				}
-				emu.row, emu.col = 0, 0
-				emu.scrollback = nil
-				emu.inAlt = false
-				emu.savedMainGrid = nil
+				*emu = *newEmu(c2, r2, emu.scrollCap)
 			}
 			emu.feed(chunk)
 			if o.fed != nil {

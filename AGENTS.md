@@ -31,12 +31,16 @@
   upstream bundle and would overwrite the patched deploy — `deploy_app_update`
   is refused server-side and `install_update` runs with `deployAppFirst=false`).
 - Frontend deploy: `cd frontend && bun run build && bun scripts/release.mjs`,
-  then `cp -R ../web /tmp/herdr-app-deploy` and
-  `bun scripts-local/patch-deploy.mjs /tmp/herdr-app-deploy` (verifier + hash
-  rewrite only — all former CSS/viewport patches are baked into source), then
-  `rsync -az --delete /tmp/herdr-app-deploy/ jitsi-meet:/opt/jitsi/config/web/herdr-app-new/`
-  and swap `herdr-app`/`herdr-app-new` on the server. Verify every
-  `release.json` file hash against the deployed copy.
+  then publish `web/` to `backups:/var/www/herdr-app/` (Caddy, site file
+  `/etc/caddy/sites/herdr.caddy`; the app moved off `jitsi-meet` 2026-10-06).
+  Copy that directory aside first, rsync everything except the entrypoints
+  (`index.html`, `version.json`, `release.json`, `herdr-bootstrap.js`, `sw.js`,
+  `_redirects` and their `.br`), then the entrypoints. NEVER pass `--delete`:
+  the web root also holds the pairing pages (`pair*.html`, `j*`) and the
+  digest-named builds that open phones still load. Verify every
+  `release.json` file hash against the live site.
+- Run the same relay release on BOTH Macs: this one and `macmini-codex`
+  (identical service label, wrapper, and `releases/` layout).
 - Relay binary: `scripts/build.sh`, stage into
   `~/.local/share/herdr-mobile-relay/releases/<version>-<hash>-darwin-arm64`
   (binary + `relay/` + `web/` + `release-manifest.json`), repoint the
@@ -190,8 +194,9 @@
 - **Coherent hc frames: sync-buffered repaint + quiet-gated snapshot**
   (v1.0.43): the phone was jumping because snapshots serialized the grid
   mid-repaint. Two layers, both in `internal/hc`:
-  - `styled.go` `feed()` buffers bytes inside a DEC `?2026l`/`?2026h`
-    sync bracket into `syncBuf` and applies them atomically at `?2026h`;
+  - `styled.go` `feed()` buffers bytes inside a DEC `?2026h`/`?2026l`
+    sync bracket into `syncBuf` and applies them atomically at `?2026l`
+    (`h` BEGINS, `l` ENDS; both were inverted before v1.0.59);
     chunk-split escape sequences park in `pending[]` until the rest of
     the sequence arrives (`escape`/`csi` return `len(data)+1` to mark
     truncation). `RenderVT` flushes `syncBuf` at end-of-capture; the
@@ -212,12 +217,32 @@
     the 127↔150-row oscillation measured in `tests/scroll-harness/`.
 - **Unclosed `?2026` brackets must not starve the grid** (v1.0.44):
   sync buffering trusted the bracket to close; some herdr-core attaches
-  emit `?2026l` and never `?2026h`, so the whole stream buffered and
+  open a bracket and never close it, so the whole stream buffered and
   `serialize()` returned empty → plain-read fallback → monochrome.
-  `snapshot()` now calls `emu.flushSync()` unconditionally on the quiet
-  path (quiet = repaint done, drain held sync) and on the deadline path.
+  `snapshot()` calls `emu.flushSync()` once the deadline passes and the
+  stream is silent, or when nothing was ever served.
   Rule: any content-hold keyed on an input marker needs a reader-driven
   flush, because the close marker may simply never arrive.
+- **Duplicated live region = the emulator lost the cursor** (v1.0.59): inline
+  TUIs (omp) repaint with RELATIVE moves, so one misread sequence strands a
+  second boat/status/TODO block higher up for good. `styled.go` contracts:
+  - Every CSI with a private prefix (`< = > ?`) or an intermediate byte is
+    ignored except `?…h/l`. `ESC[=5;1u` (kitty keyboard) read as plain
+    `CSI u` is "restore cursor" and was the root cause.
+  - Autowrap off (`?7l`) clips at the last column; omp brackets repaints
+    with it. Rune widths must match the terminal's (zero-width marks, BMP
+    emoji), or rows drift.
+  - A full scrollback drops its OLDEST row. `ED 3` clears scrollback only.
+  - Apps that use sync brackets serve as soon as no bracket is open; the
+    40ms quiet gate applies only to apps that never bracket.
+  To diagnose, compare a serialized observer frame with `hc read <addr>`:
+  every emulator row must exist there.
+- **Desktop-width rows on the phone** (v1.0.59): hc panes keep their desktop
+  width (leases are no-ops), so `terminal.ts` fits rows itself: an overlong
+  row first gives up its widest interior gap, and wave rows are cropped to
+  the phone with the boat's position mapped. Per-line output is memoized in
+  `LineCache`: a value may depend only on its key, cached rows are never
+  mutated, and `setTerminalScheme` clears it.
 - **Chip + styled parity for hc panes** (v1.0.45/46): bare-`omp` hc
   window tabs carry no `--session-dir`, so `agentSessionDirFor`
   (sessionmeta.go) resolves the dir via `lsof` on the foreground pid —

@@ -146,7 +146,7 @@
   let resizeWaitTimer: ReturnType<typeof setTimeout> | null = null;
   let displayed = $state('');
   let renderedHtml = $state('');
-  let renderedRows = $state<RenderedTerminalRow[]>([]);
+  let renderedRows = $state.raw<RenderedTerminalRow[]>([]);
   let virtualRows = $state<{ index: number; html: string }[]>([]);
   let virtualTopHeight = $state(0);
   let virtualBottomHeight = $state(0);
@@ -179,6 +179,11 @@
   let lastPreserveLineEnds = false;
   let lastWrapColumns = 0;
   let jumpVisible = $state(false);
+  // The action buttons float over the first terminal rows. While the reader
+  // moves through history they step aside, and return once the scroll rests.
+  let readingScroll = $state(false);
+  let readingScrollTimer: ReturnType<typeof setTimeout> | undefined;
+  const READING_SCROLL_REST_MS = 900;
   let arrowsOpen = $state(false);
   let fkeysOpen = $state(false);
   // Arrow pad: the ↔ button is a gesture pad — press-drag locks a direction
@@ -750,6 +755,7 @@
       clearInterval(refresh);
       clearInterval(refreshPaneSizeLease);
       if (keyFlashTimer) clearTimeout(keyFlashTimer);
+      clearTimeout(readingScrollTimer);
       stopArrowRepeat();
       if (keyReadTimer) clearTimeout(keyReadTimer);
       for (const command of keyQueue.splice(0)) command.resolve(false);
@@ -1922,10 +1928,17 @@
     });
   }
 
+  function noteReadingScroll() {
+    readingScroll = true;
+    clearTimeout(readingScrollTimer);
+    readingScrollTimer = setTimeout(() => { readingScroll = false; }, READING_SCROLL_REST_MS);
+  }
+
   function handleScroll() {
     // A scroll event queued during teardown can fire after Svelte has already
     // cleared the bind:this reference; there is nothing left to measure.
     if (!terminalElement) return;
+    if (!virtualStickToBottom && terminalElement.scrollTop !== virtualScrollTop) noteReadingScroll();
     // Per-event deltas on a touch device are sub-pixel, so intent is the
     // accumulated upward travel, not the size of this one event.
     const scrollDelta = terminalElement.scrollTop - virtualScrollTop;
@@ -2551,13 +2564,6 @@
     role="log"
     aria-label="Agent terminal output"
     onscroll={handleScroll}
-    onpointerup={() => {
-      if (terminalElement) {
-        const gap = terminalElement.scrollHeight - terminalElement.scrollTop - terminalElement.clientHeight;
-        virtualStickToBottom = gap < 48;
-        jumpVisible = !virtualStickToBottom;
-      }
-    }}
     onclick={terminalSurfaceClick}
   >
     <span
@@ -2640,7 +2646,7 @@
       ></textarea>
     </section>
   {/if}
-  <div class="terminal-copy">
+  <div class="terminal-copy" class:reading={readingScroll}>
     {#if !readOnly}
       <Button
         variant={directInput ? 'default' : 'secondary'}

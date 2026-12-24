@@ -53,7 +53,43 @@ let scheme = TERMINAL_SCHEMES.dark;
 
 export function setTerminalScheme(next: TerminalScheme): void {
   scheme = TERMINAL_SCHEMES[next];
+  for (const cache of [wrapCache, backgroundCache, rowCache]) cache.clear();
 }
+
+const LINE_CACHE_GENERATION = 4096;
+
+/**
+ * A streaming frame repeats nearly every line of the one before it, so the
+ * per-line work is memoized. Two generations bound the memory without
+ * per-hit bookkeeping: a full young map becomes the old one, and lines still
+ * on screen are promoted back on their next hit. Cached values are shared
+ * between frames and must never be mutated.
+ */
+class LineCache<T> {
+  #young = new Map<string, T>();
+  #old = new Map<string, T>();
+
+  get(key: string, make: () => T): T {
+    let value = this.#young.get(key);
+    if (value !== undefined) return value;
+    value = this.#old.get(key) ?? make();
+    if (this.#young.size >= LINE_CACHE_GENERATION) {
+      this.#old = this.#young;
+      this.#young = new Map();
+    }
+    this.#young.set(key, value);
+    return value;
+  }
+
+  clear(): void {
+    this.#young.clear();
+    this.#old.clear();
+  }
+}
+
+const wrapCache = new LineCache<readonly string[]>();
+const backgroundCache = new LineCache<string>();
+const rowCache = new LineCache<RenderedTerminalRow>();
 
 export const TERMINAL_SEPARATOR_TOKEN = '\uE000HERDR_SEPARATOR\uE000';
 export const TERMINAL_REPEATED_RUN_LIMIT = 24;
@@ -746,7 +782,7 @@ export function ansiLineBackgroundStyle(line: string, background: string): strin
 }
 
 export function ansiLineBackgrounds(lines: string[]): string[] {
-  const backgrounds = lines.map(ansiLineBackground);
+  const backgrounds = lines.map((line) => backgroundCache.get(line, () => ansiLineBackground(line)));
   for (let start = 1; start < lines.length - 1; start += 1) {
     if (backgrounds[start] || stripAnsi(lines[start]).trim()) continue;
     let end = start;
@@ -835,7 +871,8 @@ export function terminalHtmlRows(
 ): RenderedTerminalRow[] {
   const lines = text.split('\n');
   const backgrounds = ansiLineBackgrounds(lines);
-  return lines.map((line, index) => {
+  const mode = `${Number(normalizeLightPalette)}${Number(preserveLineEnds)}|${maxFixedGridColumns}`;
+  return lines.map((line, index) => rowCache.get(`${mode}|${backgrounds[index]}|${line}`, () => {
     if (line === TERMINAL_SEPARATOR_TOKEN) {
       return {
         html: '<span class="term-separator" aria-hidden="true"></span>',
@@ -879,7 +916,7 @@ export function terminalHtmlRows(
       wideGrid,
       separator: false,
     };
-  });
+  }));
 }
 
 export function terminalHtml(
@@ -892,6 +929,66 @@ export function terminalHtml(
     .join('');
 }
 
+/** Remove the visible UTF-16 range [from, to) and keep every escape in it. */
+function dropVisibleRange(line: string, from: number, to: number): string {
+  const start = rawIndexAtVisibleOffset(line, from);
+  const end = rawIndexAtVisibleOffset(line, to);
+  const escapes = line.slice(start, end).match(/\x1b\[[0-9;?]*[ -/]*[@-~]/g)?.join('') || '';
+  return line.slice(0, start) + escapes + line.slice(end);
+}
+
+const LAYOUT_GAP_MIN = 8;
+const LAYOUT_GAP_KEPT = 2;
+
+// A TUI right-aligns stats and box edges with a run of spaces as wide as the
+// desktop pane. Wrapping that padding costs the phone several blank rows per
+// line, so an overlong row gives up its widest interior gap first.
+function shrinkLayoutGap(line: string, plain: string, overflow: number): string {
+  let from = -1;
+  let length = 0;
+  for (const match of plain.matchAll(/(?<=\S) +(?=\S)/gu)) {
+    if (match[0].length >= LAYOUT_GAP_MIN && match[0].length > length) {
+      from = match.index;
+      length = match[0].length;
+    }
+  }
+  if (from < 0) return line;
+  const removed = Math.min(overflow, length - LAYOUT_GAP_KEPT);
+  return dropVisibleRange(line, from + length - removed, from + length);
+}
+
+const WAVE_ROW = /^[~\-\\_/]+$/u;
+const WAVE_HULL = /[\\_/]+/u;
+
+// OMP's working animation is a boat crossing a sea as wide as the desktop
+// pane: a mast row above one row of waves. Word-wrapped, it fills several
+// phone rows with water and cuts the mast loose from the hull. Crop both rows
+// to the phone's width instead, mapping the boat's progress so it still sails
+// from one edge of the screen to the other.
+function cropWaveRows(lines: string[], maxColumns: number): string[] {
+  if (maxColumns < 1) return lines;
+  const out = lines.slice();
+  for (let index = 0; index < lines.length; index += 1) {
+    if (!lines[index].includes('~')) continue;
+    const plain = stripAnsi(lines[index]).trimEnd();
+    if (plain.length <= maxColumns || !WAVE_ROW.test(plain)) continue;
+    const hull = plain.match(WAVE_HULL);
+    const hullStart = hull?.index ?? 0;
+    const travel = plain.length - (hull?.[0].length ?? 0);
+    const phoneTravel = maxColumns - (hull?.[0].length ?? 0);
+    const start = travel > 0 ? hullStart - Math.round((hullStart / travel) * phoneTravel) : 0;
+    const crop = (line: string, width: number) =>
+      dropVisibleRange(dropVisibleRange(line, start + maxColumns, width), 0, start);
+    out[index] = crop(lines[index], plain.length);
+    const above = index > 0 ? stripAnsi(lines[index - 1]).trimEnd() : '';
+    const mast = above.search(/\S/u);
+    if (hull && mast >= hullStart - 1 && above.length <= hullStart + hull[0].length + 1) {
+      out[index - 1] = crop(lines[index - 1], above.length);
+    }
+  }
+  return out;
+}
+
 // Wrap physical lines at word boundaries into fixed-height rows, never UTF-16
 // offsets or browser multiline boxes. Carry only the renderer's active SGR
 // attributes, not the growing history of escapes. A word longer than the pane
@@ -899,10 +996,17 @@ export function terminalHtml(
 // cap on its own row. Normal mode bounds decorated content too.
 function wrapTerminalLine(line: string, maxColumns: number): string[] {
   if (maxColumns < 1) return [line];
-  const plain = stripAnsi(line);
-  if (terminalTextColumns(plain) <= maxColumns) return [line];
+  let plain = stripAnsi(line);
+  const overflow = terminalTextColumns(plain) - maxColumns;
+  if (overflow <= 0) return [line];
   if (hasTerminalBoxCell(line)
     && (isSeparatorOnlyLine(line) || isHorizontalBorderLine(line))) return [TERMINAL_SEPARATOR_TOKEN];
+  const shrunk = shrinkLayoutGap(line, plain, overflow);
+  if (shrunk !== line) {
+    line = shrunk;
+    plain = stripAnsi(line);
+    if (terminalTextColumns(plain) <= maxColumns) return [line];
+  }
 
   // Partition the raw line into one segment per visible grapheme so ANSI
   // inside a combining sequence stays with its cluster, and snapshot the
@@ -1039,10 +1143,10 @@ export function renderTerminalContent(
     ? preservedTerminalDisplayContent(content)
     : compactSeparatorLines(terminalDisplayContent(content));
   const display = mergeReflowedRules(
-    (preserveLayout && !preserveLineEnds
+    cropWaveRows(preserveLayout && !preserveLineEnds
       ? markedDisplay.split('\n').map(trimAnsiLineEnd)
-      : markedDisplay.split('\n'))
-      .flatMap((line) => wrapTerminalLine(line, maxFixedGridColumns)),
+      : markedDisplay.split('\n'), maxFixedGridColumns)
+      .flatMap((line) => wrapCache.get(`${maxFixedGridColumns}|${line}`, () => wrapTerminalLine(line, maxFixedGridColumns))),
     maxFixedGridColumns,
   ).join('\n');
   if (format !== 'ansi') {
