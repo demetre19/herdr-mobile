@@ -157,7 +157,11 @@
 - **Compaction (v1.0.60):** OMP answers a compaction with `ESC[2J ESC[3J` and
   repaints almost nothing, so the text is gone from the core as well. The phone
   keeps its rows (`frontend/src/lib/scrollback.ts`); the transcript is the only
-  complete copy.
+  complete copy, so `TerminalView` pages it in above the terminal's rows
+  (`terminal-history.ts`: `historyCut` finds where the screen takes over,
+  `historyAnsi` draws turns like OMP). It must stay inline in the terminal; the
+  user rejected a link to the Conversation page. Rows prepend by lowering
+  `scrollbackBase` and shifting `scrollTop` by the same amount.
 - **Push (v1.0.60):** `publishAgentPush` already retracts the pane's older
   events; calling `ResolvePaneID(pane, "")` after it cancels the new one.
   Targets resolve in both lanes (`pushTargetCurrent`, `App.svelte`). Chrome

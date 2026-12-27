@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { CLEARED_ROW, mergeScrollback, type Scrollback } from '$lib/scrollback';
+import { CLEARED_ROW, collapseHoles, mergeScrollback, type Scrollback } from '$lib/scrollback';
 import type { RenderedTerminalRow } from '$lib/terminal';
 
 const row = (text: string): RenderedTerminalRow => ({
@@ -69,5 +69,18 @@ describe('mergeScrollback', () => {
   it('treats a short screen redrawing itself as a redraw', () => {
     const state = mergeScrollback(start(lines(0, 20)), lines(0, 6, 'menu'));
     expect(texts(state)).toEqual(texts(start(lines(0, 6, 'menu'))));
+  });
+});
+
+describe('collapseHoles', () => {
+  const blanks = (count: number) => Array.from({ length: count }, () => row(''));
+  it('closes a screenful of nothing but keeps ordinary spacing', () => {
+    const rows = [row('Server compacted'), ...blanks(28), row('status'), ...blanks(2), row('prompt')];
+    expect(collapseHoles(rows).map((entry) => entry.text)).toEqual(['Server compacted', '', '', 'status', '', '', 'prompt']);
+  });
+  it('leaves painted and separator rows alone', () => {
+    const band = { ...row(''), html: '<span class="ansi-line" style="background:#111"></span>' };
+    const rows = Array.from({ length: 8 }, () => band);
+    expect(collapseHoles(rows)).toBe(rows);
   });
 });

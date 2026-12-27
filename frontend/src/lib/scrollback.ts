@@ -120,3 +120,25 @@ export function mergeScrollback(
   }
   return keep(start < 0 ? archived : start);
 }
+
+/** Blank rows in a row that count as a hole rather than spacing. */
+const HOLE_ROWS = 6;
+const HOLE_KEPT = 2;
+
+/**
+ * A program that wiped its screen leaves most of the desktop-sized grid empty
+ * between its last output and its status bar: a full phone screen of nothing.
+ */
+export function collapseHoles(rows: RenderedTerminalRow[]): RenderedTerminalRow[] {
+  const blank = (row: RenderedTerminalRow): boolean =>
+    !row.separator && !row.text.trim() && !row.html.includes('style=');
+  const out: RenderedTerminalRow[] = [];
+  for (let index = 0; index < rows.length;) {
+    let end = index;
+    while (end < rows.length && blank(rows[end])) end += 1;
+    const run = end - index;
+    out.push(...rows.slice(index, index + (run >= HOLE_ROWS ? HOLE_KEPT : Math.max(run, 1))));
+    index += Math.max(run, 1);
+  }
+  return out.length === rows.length ? rows : out;
+}

@@ -69,7 +69,9 @@
     TerminalFrame,
   } from '$lib/types';
   import type { RenderedTerminalRow } from '$lib/terminal';
-  import { mergeScrollback } from '$lib/scrollback';
+  import { collapseHoles, mergeScrollback } from '$lib/scrollback';
+  import { ConversationHistoryController, type ConversationHistoryControllerState } from '$lib/conversation-history';
+  import { historyAnsi, historyCut, type HistoryCut } from '$lib/terminal-history';
   import { mountTerminalWakeLock } from '$lib/wake-lock';
 
   const connections = relayStore.connections;
@@ -162,10 +164,16 @@
   let scrollbackBase = 0;
   // Leading rows kept from before the program cleared its terminal.
   let archivedRows = 0;
+  // Of those, the ones drawn from the recorded transcript. They sit on top of
+  // everything the terminal itself has shown.
+  let transcriptRows = 0;
   let rowHeightPx = 17.4;
   // Client-side cap; rows the relay cropped stay readable well past the
   // relay's own truncation boundary.
   const LOCAL_SCROLLBACK_MAX = 5_000;
+  const TRANSCRIPT_ROWS_MAX = 25_000;
+  // Unwrapped prose is unreadable in wide view; the agent wraps it as well.
+  const WIDE_TRANSCRIPT_COLUMNS = 160;
   let virtualStickToBottom = true;
   let virtualScrollResetPending = false;
   let virtualScrollTop = 0;
@@ -239,6 +247,16 @@
   let paneSizeLeaseError = $state('');
   let requestedPaneId = '';
   const historyAvailable = $derived(hasConversationHistory(agent, $connections.get(agent.relay_id)));
+  let transcript = $state.raw<ConversationHistoryControllerState | null>(null);
+  let transcriptController: ConversationHistoryController | null = null;
+  let transcriptCut: HistoryCut | null = null;
+  const transcriptStatus = $derived.by(() => {
+    if (transcript?.error) return transcript.error.message;
+    if (transcript && !transcript.available) return transcript.reason;
+    if (transcript?.beginningReached) return 'Start of the conversation';
+    if (transcript && transcript.requestPhase !== 'idle') return 'Loading earlier conversation…';
+    return '';
+  });
   let slashCatalog = $state<SlashCommandCatalog>({ commands: [], truncated: false });
   let slashCatalogLoading = $state(true);
   let slashCatalogUnavailable = $state(false);
@@ -510,6 +528,7 @@
         renderedRows = rendered.rows;
         scrollbackBase = 0;
         archivedRows = 0;
+        transcriptRows = 0;
         renderWindowAt(Number.POSITIVE_INFINITY, true);
         lastFormat = '';
         lastContent = '';
@@ -762,6 +781,7 @@
       clearInterval(refreshPaneSizeLease);
       if (keyFlashTimer) clearTimeout(keyFlashTimer);
       clearTimeout(readingScrollTimer);
+      transcriptController?.cancel();
       stopArrowRepeat();
       if (keyReadTimer) clearTimeout(keyReadTimer);
       for (const command of keyQueue.splice(0)) command.resolve(false);
@@ -804,7 +824,8 @@
     lastPreserveLayout = preserve;
     lastPreserveLineEnds = preserveLineEnds;
     lastWrapColumns = wrapColumns;
-    const trimmed = spliceScrollback(rendered.rows, layoutChanged);
+    if (layoutChanged && transcriptRows) placeTranscript(renderTranscript());
+    const trimmed = spliceScrollback(collapseHoles(rendered.rows), layoutChanged);
     virtualStickToBottom = stick;
     virtualScrollResetPending = Boolean(terminalElement);
     renderWindowAt(
@@ -839,6 +860,73 @@
     }
     rememberVirtualScrollGeometry(terminalElement);
     virtualScrollResetPending = false;
+    wantTranscript();
+  }
+
+  // --- Recorded transcript above the terminal's own rows ---------------------
+  // A terminal only holds what its program last painted, and an agent that
+  // compacts wipes it. The transcript carries the rest, drawn as more terminal.
+
+  function renderTranscript(): RenderedTerminalRow[] {
+    if (!transcript || !transcriptCut) return [];
+    const ansi = historyAnsi(transcript.entries, transcriptCut);
+    return ansi
+      ? renderTerminalContent(ansi, 'ansi', true, false, lastWrapColumns || WIDE_TRANSCRIPT_COLUMNS).rows
+      : [];
+  }
+
+  /** Swap the transcript rows; returns how many rows everything below moved. */
+  function placeTranscript(rows: RenderedTerminalRow[]): number {
+    const added = rows.length - transcriptRows;
+    renderedRows = rows.concat(renderedRows.slice(transcriptRows));
+    transcriptRows = rows.length;
+    archivedRows += added;
+    // The rows below keep their global indices, so the DOM keeps their nodes.
+    scrollbackBase -= added;
+    return added;
+  }
+
+  /** Load older turns once the reader, or a short terminal, is near the top. */
+  function wantTranscript() {
+    const element = terminalElement;
+    if (!element || !historyAvailable || !lastContent || transcriptRows >= TRANSCRIPT_ROWS_MAX) return;
+    const near = element.clientHeight * 2;
+    if (element.scrollTop > near && renderedRows.length * rowHeightPx > near) return;
+    if (!transcriptController) {
+      transcriptController = new ConversationHistoryController(agent, {
+        request: (target, request) => relayStore.getConversationHistory(target, request),
+        onState: (state) => { void showTranscript(state); },
+        isActive: () => componentMounted && document.visibilityState !== 'hidden' && !$securityState.locked,
+      });
+      transcriptController.start();
+    } else if (transcript?.requestPhase === 'idle' && transcript.hasMore && !transcript.error) {
+      transcriptController.demandOlder();
+    }
+  }
+
+  async function showTranscript(state: ConversationHistoryControllerState) {
+    const changed = state.entries.length !== transcript?.entries.length
+      || state.entries[0]?.id !== transcript?.entries[0]?.id;
+    transcript = state;
+    if (!terminalElement) return;
+    if (changed && state.entries.length) {
+      transcriptCut ??= historyCut(state.entries, renderedRows.map((row) => row.text));
+      const element = terminalElement;
+      // A terminal shorter than the screen has no position to preserve: its
+      // reader is at the end, which is where the view belongs afterwards.
+      if (element.scrollHeight <= element.clientHeight + 1) virtualStickToBottom = true;
+      const stick = virtualStickToBottom;
+      const shift = placeTranscript(renderTranscript()) * rowHeightPx;
+      virtualScrollResetPending = true;
+      const top = element.scrollTop + shift;
+      renderWindowAt(stick ? Number.POSITIVE_INFINITY : top, true);
+      await tick();
+      element.scrollTop = stick ? element.scrollHeight : top;
+      if (stick) jumpVisible = false;
+      rememberVirtualScrollGeometry(element);
+      virtualScrollResetPending = false;
+    }
+    if (state.requestPhase === 'idle') wantTranscript();
   }
 
   // Splice a snapshot into the retained scrollback. The largest suffix-prefix
@@ -849,9 +937,12 @@
   function spliceScrollback(next: RenderedTerminalRow[], reflowed: boolean): number {
     if (!renderedRows.length) scrollbackBase = 0;
     const merged = mergeScrollback({ rows: renderedRows, archived: archivedRows }, next, reflowed);
-    const removed = Math.max(0, merged.rows.length - LOCAL_SCROLLBACK_MAX);
+    // A repaint may have replaced the end of the transcript with live rows.
+    while (transcriptRows && merged.rows[transcriptRows - 1] !== renderedRows[transcriptRows - 1]) transcriptRows -= 1;
+    const removed = Math.max(0, merged.rows.length - transcriptRows - LOCAL_SCROLLBACK_MAX);
+    if (removed) transcriptRows = Math.max(0, transcriptRows - removed);
     scrollbackBase += removed;
-    archivedRows = Math.max(0, merged.archived - removed);
+    archivedRows = Math.max(transcriptRows, merged.archived - removed);
     renderedRows = removed ? merged.rows.slice(removed) : merged.rows;
     return removed;
   }
@@ -1959,6 +2050,7 @@
       return;
     }
     renderWindowAt(scrollTop);
+    wantTranscript();
   }
 
   function paneSizeLeaseSupported(target: Agent): boolean {
@@ -2543,14 +2635,13 @@
       style="font-weight: 700; pointer-events: none; position: absolute; visibility: hidden; white-space: pre;"
     >{CELL_MEASURE_TEXT}</span>
     {#if historyAvailable}
-      <button
-        type="button"
-        class="terminal-full-history"
-        onclick={(event) => {
-          event.stopPropagation();
-          replaceView({ view: 'history', paneId: agent.pane_id, target: targetRefForAgent(agent) || undefined });
-        }}
-      >↑ Full conversation history</button>
+      <!-- Always present: appearing or vanishing would move every row. -->
+      <div class="terminal-history-status" role="status">
+        <span>{transcriptStatus}</span>
+        {#if transcript?.errorRetryable}
+          <button type="button" onclick={(event) => { event.stopPropagation(); transcriptController?.retry(); }}>Retry</button>
+        {/if}
+      </div>
     {/if}
     <div class="term-screen" data-terminal-row-count={renderedRows.length}>
       {#if virtualTopHeight > 0}

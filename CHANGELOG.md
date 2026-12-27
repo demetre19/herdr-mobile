@@ -4,6 +4,15 @@ Notable user-facing changes to Herdr Mobile Relay are documented here. The
 project follows [Semantic Versioning](https://semver.org/).
 
 
+## [1.0.61] - 2026-12-28 (fork: demetre19/herdr-mobile)
+
+### Changed
+
+- The earlier conversation is part of the terminal: scroll up and it continues
+  past a compaction, drawn like the rest of the output. It no longer opens a
+  separate page; the header button still does.
+- A screen the agent wiped no longer shows a tall blank gap.
+
 ## [1.0.60] - 2026-12-28 (fork: demetre19/herdr-mobile)
 
 ### Fixed
