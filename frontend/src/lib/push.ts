@@ -174,7 +174,22 @@ async function legacyPushEndpoint(): Promise<string> {
   }
 }
 
-export async function registerPushSubscription(relayId: string): Promise<boolean> {
+/**
+ * Chrome answers getSubscription() with an endpoint on a reserved host once
+ * the push service has dropped the subscription. Nothing can deliver to it.
+ */
+function deadEndpoint(endpoint: string): boolean {
+  try {
+    return new URL(endpoint).hostname.endsWith('.invalid');
+  } catch {
+    return true;
+  }
+}
+
+/** Relays already given a brand-new subscription since the app opened. */
+const renewedRelays = new Set<string>();
+
+export async function registerPushSubscription(relayId: string, renew = false): Promise<boolean> {
   const connection = relayStore.connection(relayId);
   if (!connection || relayProtocolError(connection)) return false;
   if (!connection.vapidPublicKey) {
@@ -198,7 +213,7 @@ export async function registerPushSubscription(relayId: string): Promise<boolean
     const replaced: string[] = [];
     const actualKey = subscription ? subscriptionApplicationServerKey(subscription) : '';
     const savedKey = localStorage.getItem(relayVapidStorageKey(relayId)) || '';
-    if (subscription && ((actualKey && actualKey !== connection.vapidPublicKey) || (!actualKey && savedKey && savedKey !== connection.vapidPublicKey))) {
+    if (subscription && (renew || deadEndpoint(subscription.endpoint) || (actualKey && actualKey !== connection.vapidPublicKey) || (!actualKey && savedKey && savedKey !== connection.vapidPublicKey))) {
       replaced.push(subscription.endpoint);
       await subscription.unsubscribe();
       subscription = null;
@@ -226,7 +241,8 @@ export async function registerPushSubscription(relayId: string): Promise<boolean
     }
     relayStore.setPushStatus(relayId, 'sent');
     return true;
-  } catch {
+  } catch (error) {
+    console.warn('push subscription failed', relayId, error);
     relayStore.setPushStatus(relayId, 'failed');
     return false;
   }
@@ -307,7 +323,7 @@ export async function enableNotifications(): Promise<void> {
     if (!notificationsEnabled()) return;
     localStorage.setItem(PUSH_ENABLED_KEY, 'true');
     await readyServiceWorker();
-    await Promise.all([...get(relayStore.connections).keys()].map(registerPushSubscription));
+    await Promise.all([...get(relayStore.connections).keys()].map((relayId) => registerPushSubscription(relayId)));
   } finally {
     refreshPushPreferences();
     relayStore.notificationBusy.set(false);
@@ -342,7 +358,7 @@ export async function setFinishedNotifications(enabled: boolean): Promise<void> 
   refreshPushPreferences();
   relayStore.notificationBusy.set(true);
   try {
-    await Promise.all([...get(relayStore.connections).keys()].map(registerPushSubscription));
+    await Promise.all([...get(relayStore.connections).keys()].map((relayId) => registerPushSubscription(relayId)));
   } finally {
     relayStore.notificationBusy.set(false);
   }
@@ -371,9 +387,28 @@ export async function sendPushPolicy(relayId: string, policy: DevicePushPolicy):
   });
 }
 
-export function sendTargetedPushTest(request: PushTestRequest): boolean {
+/** Waits for the relay's answer to a subscription that was just sent. */
+async function pushSubscriptionSettled(relayId: string): Promise<boolean> {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    const status = relayStore.connection(relayId)?.pushStatus;
+    if (status === 'subscribed') return true;
+    if (status === 'failed' && renewedRelays.has(relayId)) return false;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return false;
+}
+
+/** A test re-registers first, so it also repairs a lost subscription. */
+export async function sendTargetedPushTest(request: PushTestRequest): Promise<boolean> {
   if (!request.relay_id) return false;
   relayStore.beginPushTest(request.relay_id);
+  renewedRelays.delete(request.relay_id);
+  if (!await registerPushSubscription(request.relay_id)
+    || !await pushSubscriptionSettled(request.relay_id)) {
+    relayStore.rejectPushTest(request.relay_id, 'not_subscribed');
+    return false;
+  }
   const sent = messageCallbacks.send(request.relay_id, {
     type: 'push_test_device',
     protocol: APP_PROTOCOL_VERSION,
@@ -387,5 +422,11 @@ export function initializePush(): void {
   relayStore.setPushConfigHandler((relayId) => {
     if (pushOptedIn()) void registerPushSubscription(relayId);
     else void refreshPushSubscriptionState(relayId);
+  });
+  relayStore.setPushRejectedHandler((relayId) => {
+    if (!pushOptedIn() || renewedRelays.has(relayId)) return;
+    // Offering the same subscription again would be refused forever.
+    renewedRelays.add(relayId);
+    void registerPushSubscription(relayId, true);
   });
 }

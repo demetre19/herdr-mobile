@@ -1,19 +1,31 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { get } from 'svelte/store';
   import AppDialog from '$components/ui/AppDialog.svelte';
   import AppSelect from '$components/ui/AppSelect.svelte';
   import Button from '$components/ui/Button.svelte';
   import { agentOpeningView, isAgentView, paneViewPreferenceKey } from '$lib/agent-view';
-  import { displayName, hostLabel, sessionName, tabName } from '$lib/agents';
+  import { displayName, hostLabel, sessionName, sessionTitle } from '$lib/agents';
   import { defaultAgentView, paneAgentViewOverrides, setPaneAgentView } from '$lib/preferences';
   import { replaceView } from '$lib/router';
   import { relayStore } from '$lib/store';
   import type { Agent } from '$lib/types';
 
-  let { open = $bindable(false), agent, readOnly = false }: { open?: boolean; agent: Agent | null; readOnly?: boolean } = $props();
+  let {
+    open = $bindable(false),
+    agent,
+    readOnly = false,
+    renameFirst = false,
+  }: {
+    open?: boolean;
+    agent: Agent | null;
+    readOnly?: boolean;
+    /** Open straight on the tab name instead of the menu. */
+    renameFirst?: boolean;
+  } = $props();
   let name = $state('');
-  let renameMode = $state<'tab' | 'session' | ''>('');
+  type RenameMode = 'tab' | 'session' | 'workspace';
+  let renameMode = $state<RenameMode | ''>('');
   let confirming = $state<'clear' | 'stop' | ''>('');
   let busy = $state(false);
   let initializedPaneId = '';
@@ -52,18 +64,19 @@
     name = '';
     renameMode = '';
     confirming = '';
+    if (renameFirst) untrack(() => void beginRename('tab'));
   });
 
   $effect(() => {
     if (renameMode === 'session' && !sessionRenameAvailable) renameMode = '';
   });
 
-  async function beginRename(mode: 'tab' | 'session') {
+  async function beginRename(mode: RenameMode) {
     if (!agent || readOnly || (mode === 'session' && !sessionRenameAvailable)) return;
     confirming = '';
     renameMode = mode;
     name = mode === 'tab'
-      ? tabName(agent) || String(agent.project || '')
+      ? sessionTitle(agent)
       : sessionName(agent);
     await tick();
     nameInput?.focus();
@@ -72,6 +85,10 @@
 
   async function cancelRename() {
     const mode = renameMode;
+    if (renameFirst) {
+      open = false;
+      return;
+    }
     renameMode = '';
     name = '';
     await tick();
@@ -122,6 +139,22 @@
       await relayStore.sendToAgent(agent, { type: 'agent_rename', name: value });
       open = false;
       relayStore.showToast(`Tab renamed to ${value}.`);
+    } catch (error) {
+      relayStore.showToast((error as Error).message, true);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function renameWorkspace() {
+    if (!agent || readOnly) return;
+    const value = nextName();
+    if (!value) return;
+    busy = true;
+    try {
+      await relayStore.sendToAgent(agent, { type: 'workspace_rename', label: value });
+      open = false;
+      relayStore.showToast(`Workspace renamed to ${value}.`);
     } catch (error) {
       relayStore.showToast((error as Error).message, true);
     } finally {
@@ -203,6 +236,7 @@
     <form class="form-stack" onsubmit={(event) => {
       event.preventDefault();
       if (renameMode === 'tab') void renameTab();
+      else if (renameMode === 'workspace') void renameWorkspace();
       else void renameSession();
     }}>
       <label for="manage-name">New {renameMode} name</label>
@@ -254,6 +288,9 @@
         <Button data-rename-action="tab" disabled={busy || readOnly} onclick={() => beginRename('tab')}>Rename Tab</Button>
         {#if sessionRenameAvailable && !isHcPane}
           <Button data-rename-action="session" variant="secondary" disabled={busy || readOnly} onclick={() => beginRename('session')}>Rename Session</Button>
+        {/if}
+        {#if isHcPane}
+          <Button data-rename-action="workspace" variant="secondary" disabled={busy || readOnly} onclick={() => beginRename('workspace')}>Rename Workspace</Button>
         {/if}
         {#if !isHcPane}
           <Button data-confirm-action="clear" variant="secondary" disabled={busy || readOnly} onclick={clearAgent}>Clear Agent</Button>

@@ -30,7 +30,7 @@
     approvalPromptPreview,
     displayName,
     hostLabel,
-    tabName,
+    sessionTitle,
   } from '$lib/agents';
   import { APP_ASSET_VERSION, APP_BUILD_ID, APP_VERSION } from '$lib/config';
   import {
@@ -48,6 +48,7 @@
   import { initializeSpeech, stopSpeech } from '$lib/speech';
   import { initializePush, notificationsEnabled, pushOptedIn, showPageNotification } from '$lib/push';
   import { parsePushOpenTarget, RELAY_PROTOCOL_VERSION } from '$lib/protocol';
+  import { federatedMachine, machineTone } from '$lib/machines';
   import { targetRefForAgent, targetRefMatchesAgent } from '$lib/resource-id';
   import {
     closeCurrentView,
@@ -84,6 +85,12 @@
   const appUpdates = appUpdateStatus;
 
   let manageOpen = $state(false);
+  // The title is a shortcut to the same dialog, opened on the name field.
+  let manageRename = $state(false);
+  function openManage(rename: boolean) {
+    manageRename = rename;
+    manageOpen = true;
+  }
   // Bound so the header's Find control can open the terminal's own find bar.
   let terminalView = $state<{ openFind: () => void } | null>(null);
   let jumpOpen = $state(false);
@@ -271,11 +278,19 @@
     if ($currentView.view === 'activity') return 'Activity';
     if ($currentView.view === 'activity_detail') return 'Activity';
     if ($currentView.view === 'localhost') return 'Localhost';
-    if (activeAgent) return tabName(activeAgent) || activeAgent.project || displayName(activeAgent);
+    if (activeAgent) return sessionTitle(activeAgent);
     if ($currentView.view === 'terminal') return 'Terminal';
     return 'herdr';
   });
   const headerMeta = $derived(activeAgent ? terminalSecondaryLabel(activeAgent) : '');
+  const headerMachine = $derived.by(() => {
+    if (!activeAgent) return null;
+    const machine = federatedMachine(activeAgent);
+    return {
+      label: machine || hostLabel(activeAgent),
+      tone: machineTone($relays, activeAgent.relay_id, machine),
+    };
+  });
   const activePinned = $derived(Boolean(activeAgent && $pinnedConversations.includes(activeAgent.pane_id)));
   const headerIndicator = $derived.by(() => {
     if (!activeAgent) return {
@@ -421,7 +436,9 @@
     }
     const relayId = matchingRelays[0].id;
     const connection = $connections.get(relayId);
-    if (connection?.status !== 'connected' || connection.inventory.state !== 'ready') {
+    // Either lane can own the target; one of them being up is enough to ask.
+    if (connection?.status !== 'connected'
+      || (connection.inventory.state !== 'ready' && $hcInventories.get(relayId)?.state !== 'ready')) {
       if (!typedPushTimeouts.has(eventRef)) {
         typedPushTimeouts.set(eventRef, setTimeout(() => {
           typedPushTimeouts.delete(eventRef);
@@ -602,7 +619,7 @@
     return (page) => {
       if (!openingRoute.fallbackToTerminalOnInitialUnavailable || page.available) return;
       if (get(currentView) !== openingRoute) return;
-      const liveAgent = get(agents).find((candidate) => candidate.pane_id === openingRoute.paneId);
+      const liveAgent = [...get(agents), ...get(hcAgents)].find((candidate) => candidate.pane_id === openingRoute.paneId);
       if (!liveAgent || !openingRoute.target) return;
       if (!targetRefMatchesAgent(openingRoute.target, liveAgent)) return;
       replaceView({ view: 'terminal', paneId: openingRoute.paneId, target: openingRoute.target });
@@ -615,18 +632,14 @@
   }
 
   // The tab name is the H1 now; meta carries the demoted context line:
-  // project dir, agent kind, host — skipping whatever the title already shows.
+  // project dir and agent kind — skipping whatever the title already shows. The
+  // computer follows as its own coloured tag.
   function terminalSecondaryLabel(agent: Agent): string {
     const parts: string[] = [];
-    const name = tabName(agent);
+    const name = sessionTitle(agent);
     const primary = agent.project || displayName(agent);
-    if (primary && primary !== name) parts.push(primary);
+    if (primary && name !== primary && !name.startsWith(`${primary} · `)) parts.push(primary);
     if (agent.agent && agent.agent !== primary && agent.agent !== name) parts.push(agent.agent);
-    const host = hostLabel(agent);
-    if (host) {
-      if (parts.length) parts[parts.length - 1] = `${parts[parts.length - 1]} @${host}`;
-      else parts.push(`@${host}`);
-    }
     return parts.join(' · ');
   }
 
@@ -647,7 +660,7 @@
       const result = await relayStore.sendCommand(relayId, { type: 'push_open_ref', event_ref: eventRef });
       const target = parsePushOpenTarget(result.data?.target, relayId);
       if (!target) throw new Error('Invalid notification target');
-      const findAgent = () => get(relayStore.agents).find(agent =>
+      const findAgent = () => [...get(agents), ...get(hcAgents)].find(agent =>
         agent.relay_id === relayId && targetRefMatchesAgent(target, agent),
       );
       let agent = findAgent();
@@ -734,10 +747,17 @@
     ></span>
     <div class="header-title">
       <div class="header-brand">
-        {#if headerTitle === 'herdr'}<span class:hc-brand={$currentView.view === 'hc'}><BrandLogo size={20} /></span>{/if}<h1>{headerTitle}</h1>
+        {#if headerTitle === 'herdr'}<span class:hc-brand={$currentView.view === 'hc'}><BrandLogo size={20} /></span>{/if}<h1>{#if activeAgent && !activeReadOnly}<button
+          type="button"
+          class="header-rename"
+          title="Rename"
+          onclick={() => openManage(true)}
+        >{headerTitle}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4"></path></svg></button>{:else}{headerTitle}{/if}</h1>
         {#if activeAgent?.raw_pane_id?.startsWith('hc:')}<span class="hc-pane-badge" title="Herdr App terminal">▣</span>{/if}
       </div>
-      {#if headerMeta}<span>{headerMeta}</span>{/if}
+      {#if headerMachine}
+        <span class="header-meta">{headerMeta} <span class={`machine-tag machine-tone-${headerMachine.tone}`}>@{headerMachine.label}</span></span>
+      {/if}
     </div>
     {#if $currentView.view === 'agents'}<span class="agent-count">{connected}/{$relays.length} relays{#if $agents.length} · {$agents.length}{/if}</span>{/if}
     </div>
@@ -800,7 +820,7 @@
             <path d="M3 5.5h7l2 2h9v11H3z"></path>
           </svg>
         </Button>
-        <Button variant="ghost" size="icon" aria-label="Manage agent" disabled={!activeAgent} onclick={() => { manageOpen = true; }}>•••</Button>
+        <Button variant="ghost" size="icon" aria-label="Manage agent" disabled={!activeAgent} onclick={() => openManage(false)}>•••</Button>
       {:else if $currentView.view === 'history'}
         <Button
           variant="ghost"
@@ -815,7 +835,7 @@
             <path d="m7 9 3 3-3 3M12 15h5"></path>
           </svg>
         </Button>
-        <Button variant="ghost" size="icon" aria-label="Manage agent" disabled={!activeAgent} onclick={() => { manageOpen = true; }}>•••</Button>
+        <Button variant="ghost" size="icon" aria-label="Manage agent" disabled={!activeAgent} onclick={() => openManage(false)}>•••</Button>
       {:else}
         <Button variant="ghost" size="icon" aria-label="Manage workspaces" title="Manage workspaces" onclick={() => toggle('workspaces')}>
           <svg class="header-symbol" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
@@ -948,7 +968,7 @@
 </div>
 
 <UpdateProgressDialog {readOnlyRelayIds} />
-<ManageDialog bind:open={manageOpen} agent={activeAgent} readOnly={activeReadOnly} />
+<ManageDialog bind:open={manageOpen} agent={activeAgent} readOnly={activeReadOnly} renameFirst={manageRename} />
 <GlobalJump bind:open={jumpOpen} agents={[...$agents, ...$hcAgents]} onselect={openAgent} />
 <WorkspaceInspector bind:open={workspaceOpen} agent={activeAgent} />
 <LockScreen />

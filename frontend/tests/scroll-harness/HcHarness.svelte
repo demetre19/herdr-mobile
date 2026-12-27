@@ -97,6 +97,19 @@
     agents: [agent('desktop', 't2', 'api'), agent('desktop', 'macbookpro-codex/t147', 'of-machinery')],
   };
 
+  // `?many` fills the lists so there is something to reorder and scroll.
+  if (location.search === '?many') {
+    for (const [index, name] of ['Apiary', 'FrankenKey', 'open-chess', 'Massive Organic Agency'].entries()) {
+      const tabs = [0, 1, 2].map((tab) => `t${index}${tab}x`);
+      laptopInv.spaces.push({
+        id: `sp-many-${index}`,
+        name,
+        tabs: tabs.map((id, tab) => ({ id: `tab-${id}`, name: tab ? `task ${tab}` : '1', terminals: [{ terminal: id, pane: id }] as never })),
+      });
+      laptopInv.agents.push(...tabs.map((id, tab) => ({ ...agent('laptop', id, tab ? `task ${tab}` : '1'), project: name })));
+    }
+  }
+
   relayStore.hcInventories.set(new Map([
     ['laptop', laptopInv],
     ['desktop', desktopInv],
@@ -149,4 +162,4 @@
   let disclosure = $state<Record<string, boolean>>({});
 </script>
 
-<HcView {connections} {relays} bind:disclosure onopen={() => {}} />
+<HcView {connections} {relays} bind:disclosure onopen={() => { const page = window as unknown as { __opened?: number }; page.__opened = (page.__opened || 0) + 1; }} />

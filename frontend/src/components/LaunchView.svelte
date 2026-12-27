@@ -186,8 +186,11 @@
     name = suggestedLaunchName(cwd, profileId);
   }
 
+  // Collapsing the list moves everything under it. A field keeps its focus
+  // through that, but a button being tapped slides away and loses the tap.
   function closeDirectoryForOtherField(event: FocusEvent) {
-    if (event.target instanceof Node && !directoryBrowser.contains(event.target)) directoryOpen = false;
+    if (event.target instanceof Node && !(event.target instanceof HTMLButtonElement)
+      && !directoryBrowser.contains(event.target)) directoryOpen = false;
   }
 
   async function submit(event: SubmitEvent) {
@@ -246,7 +249,7 @@
     try {
       const launchName = name.trim();
       const launchCwd = cwd.trim();
-      await relayStore.sendCommand(relayId, {
+      const result = await relayStore.sendCommand(relayId, {
         type: 'hc_launch',
         profile_id: profileId,
         name: launchName,
@@ -255,7 +258,16 @@
       }, 30_000);
       recordDirectoryUse(relayId, launchCwd);
       relayStore.showToast('Agent started in Herdr App.');
-      replaceView({ view: 'hc' });
+      const rawPaneId = String(result.data?.pane_id || '');
+      const launched = rawPaneId ? await relayStore.waitForAgent(relayId, { rawPaneId }) : null;
+      replaceView(launched
+        ? agentOpeningView(
+          launched,
+          get(connections).get(launched.relay_id),
+          get(defaultAgentView),
+          get(paneAgentViewOverrides),
+        )
+        : { view: 'hc' });
     } catch (caught) {
       status = (caught as Error).message;
       error = true;
@@ -292,7 +304,7 @@
       {/if}
       {#if readOnly}<p class="warning" role="status">This paired device has read-only access to the selected relay.</p>{/if}
       {#if launchTarget === 'app'}
-        <p class="hint">Opens as a tab in the selected machine's Herdr App window.</p>
+        <p class="hint">Opens in this folder's own workspace; one is made if the folder has none yet.</p>
       {:else if targetWorkspace}
         <p class="hint">New tab in workspace <strong>{targetWorkspace.label}</strong>. The desktop keeps its current focus.</p>
       {/if}

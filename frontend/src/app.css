@@ -360,6 +360,20 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .app-header nav .view-toggle { color: var(--primary); font-size: 1rem; }
 .hc-brand { color: var(--primary); display: inline-flex; }
 .launch-head { align-items: center; display: flex; justify-content: space-between; gap: .5rem; }
+/* One colour per computer, wherever a session or list names one. */
+.machine-tone-0 { --machine: #5cb3ff; }
+.machine-tone-1 { --machine: #ff7ab8; }
+.machine-tone-2 { --machine: #e3cf4a; }
+.machine-tone-3 { --machine: #3fd4b4; }
+.machine-tone-4 { --machine: #ff9d5c; }
+.machine-tone-5 { --machine: #b79bff; }
+.machine-tag, .header-title .machine-tag { background: color-mix(in srgb, var(--machine) 18%, transparent); border-radius: .35rem; color: var(--machine); display: inline-block; flex: 0 0 auto; font-size: .7rem; font-weight: 700; line-height: 1.2; padding: .1rem .4rem; white-space: nowrap; }
+:root[data-appearance='light'] .machine-tag { color: color-mix(in srgb, var(--machine) 45%, black); }
+.header-rename { background: none; border: 0; color: inherit; cursor: pointer; font: inherit; letter-spacing: inherit; overflow-wrap: anywhere; padding: 0; text-align: inherit; }
+.header-rename svg { color: var(--muted); height: .8rem; margin-inline-start: .35rem; vertical-align: -.05rem; width: .8rem; }
+.terminal-full-history { background: var(--secondary); border: 1px solid var(--border); border-radius: .5rem; color: var(--foreground); cursor: pointer; display: block; font: 600 .74rem/1 system-ui, sans-serif; left: 0; margin: 3.2rem 0 .8rem; min-height: 2.2rem; padding: 0 .8rem; position: sticky; }
+.terminal-cleared { color: var(--muted); font-style: italic; }
+.agent-tab-name > .machine-tag { margin-inline-start: .4rem; }
 .hc-pane-badge { color: var(--primary); flex: 0 0 auto; font-size: .95rem; line-height: 1; }
 .hc-pane-dot, .hc-pane-dot.hollow { background: var(--primary); border-color: var(--primary); }
 .app-header.home-header > .status-dot { flex: 0 0 auto; margin-inline-start: 1rem; }
@@ -1153,6 +1167,8 @@ button.key-flash-error { background: color-mix(in srgb, var(--danger) 30%, var(-
 .workspace-tab.tab-dragging { box-shadow: 0 .55rem 1.6rem rgb(0 0 0 / .38); border-radius: .625rem; opacity: .95; z-index: 2; }
 .workspace-tab.tab-dragging .agent-card { background: var(--card-hover); }
 /* Dragged pinned card lifts above siblings; same affordance as tab drag. */
+/* Only while a gap is open: on drop the list re-renders already in place. */
+[data-drag-key][style*='translate']:not(.pin-dragging) { transition: transform .12s ease; }
 .pin-dragging { box-shadow: 0 .55rem 1.6rem rgb(0 0 0 / .38); position: relative; z-index: 2; }
 .agent-card.pin-dragging { background: var(--card-hover); }
 

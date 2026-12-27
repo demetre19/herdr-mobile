@@ -4,6 +4,33 @@ Notable user-facing changes to Herdr Mobile Relay are documented here. The
 project follows [Semantic Versioning](https://semver.org/).
 
 
+## [1.0.60] - 2026-12-28 (fork: demetre19/herdr-mobile)
+
+### Fixed
+
+- A new session opens in its own project's workspace instead of whichever
+  workspace was active on the desktop, and the phone goes straight to it.
+- Earlier output stays on screen when an agent compacts its context.
+- Push notifications: a phone whose subscription was lost registers again by
+  itself, "Finished" notifications for App sessions are delivered, and tapping
+  a notification opens the App session it is about.
+- Closing a workspace from the phone works with current Herdr versions.
+- Starting an agent no longer needs a second tap while the folder list is open.
+- Model labels are right when several agents share a project folder.
+
+### Added
+
+- Conversation history for App sessions on the relay's own computer, including
+  everything before a compaction.
+- Hold and drag to reorder pinned sessions, workspaces, and the sessions inside
+  a workspace. Hold and release to rename or stop.
+- Tap a session's title to rename it. Workspaces can be renamed too.
+- Each computer has its own colour in the header, the list, and on pinned cards.
+
+### Changed
+
+- Sessions with only a tab number are titled by their project.
+
 ## [1.0.59] - 2026-12-24 (fork: demetre19/herdr-mobile)
 
 ### Fixed

@@ -14,6 +14,7 @@ import {
   PINNED_CONVERSATIONS_KEY,
   PINNED_WORKSPACES_KEY,
   PINNED_HC_SPACES_KEY,
+  HC_ORDER_KEY,
   WORKSPACE_DISCLOSURE_KEY,
   LEGACY_FONT_KEY,
   HOME_LAYOUT_KEY,
@@ -680,6 +681,58 @@ export function prunePinnedHcSpaces(liveKeys: ReadonlySet<string>, connectedRela
     return;
   }
   pinnedHcSpaces.set(next);
+}
+
+// --- Hand-made order in the App list -----------------------------------------
+// One flat list of space keys and pane ids. Only the relative order of entries
+// shown together matters, so every list on the page can share it.
+
+const HC_ORDER_MAX = 500;
+
+function readHcOrder(): string[] {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(HC_ORDER_KEY) || '[]');
+    return Array.isArray(parsed) ? parsed.filter((key): key is string => typeof key === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+export const hcOrder = writable<string[]>(readHcOrder());
+
+function saveOrder(key: string, store: typeof hcOrder, next: string[]): void {
+  store.set(next);
+  try {
+    localStorage.setItem(key, JSON.stringify(next));
+  } catch {
+    // Storage is full or blocked: the order still holds until the app closes.
+  }
+}
+
+export function reorderHc(order: string[]): void {
+  const moved = new Set(order);
+  saveOrder(HC_ORDER_KEY, hcOrder,
+    [...get(hcOrder).filter((key) => !moved.has(key)), ...order].slice(-HC_ORDER_MAX));
+}
+
+/** Hand-ordered entries first, in that order; the rest keep the desktop's. */
+export function sortByOrder<T>(items: T[], order: readonly string[], keyOf: (item: T) => string): T[] {
+  const rank = new Map(order.map((key, index) => [key, index]));
+  return [...items].sort((a, b) => (rank.get(keyOf(a)) ?? Infinity) - (rank.get(keyOf(b)) ?? Infinity) || 0);
+}
+
+/**
+ * Apply a new order to the pins on screen. Pins that are not — their computer
+ * is offline — keep their places.
+ */
+export function mergeVisibleOrder(all: readonly string[], order: readonly string[]): string[] {
+  const visible = new Set(order);
+  let next = 0;
+  return all.map((key) => (visible.has(key) ? order[next++] : key));
+}
+
+export function reorderPinnedHcSpaces(order: string[]): void {
+  saveOrder(PINNED_HC_SPACES_KEY, pinnedHcSpaces, mergeVisibleOrder(get(pinnedHcSpaces), order));
 }
 
 // --- Per-relay default directory (FR3) ---------------------------------------

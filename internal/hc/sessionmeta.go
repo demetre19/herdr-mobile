@@ -18,15 +18,91 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
 
+// ttyEntry remembers which tty a terminal runs on, per foreground pid.
+type ttyEntry struct {
+	pid int64
+	tty string
+}
+
+var ttyDevice = regexp.MustCompile(`(?m)^n/dev/(tty\w+)$`)
+
+// localSessionFile returns the transcript the OMP in a local terminal is
+// writing, or "" when it cannot be proven. OMP records its live session per
+// tty in ~/.omp/agent/terminal-sessions/<tty> (cwd on line 1, transcript on
+// line 2) and rewrites it on /new and resume. The open-file table is no
+// substitute: an idle OMP holds no transcript open, and "newest file in the
+// project folder" belongs to whichever agent there wrote last.
+func (w *Watcher) localSessionFile(ctx context.Context, address string, full *CoreTerminal) string {
+	if full == nil || full.Foreground == nil || full.Foreground.Pid <= 0 {
+		return ""
+	}
+	pid := full.Foreground.Pid
+	entry := w.ttys[address]
+	if entry.pid != pid {
+		// A tool child in the foreground may have piped stdio; the terminal
+		// has not moved, so keep its last known tty.
+		if tty := processTTY(ctx, pid); tty != "" {
+			entry = ttyEntry{pid: pid, tty: tty}
+			w.ttys[address] = entry
+		}
+	}
+	if entry.tty == "" {
+		return ""
+	}
+	return sessionFileForTTY(os.Getenv("HOME"), entry.tty, time.UnixMilli(full.CreatedMs))
+}
+
+func processTTY(ctx context.Context, pid int64) string {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	// lsof exits non-zero when any requested descriptor is missing.
+	out, _ := exec.CommandContext(ctx, "lsof", "-a", "-p", fmt.Sprint(pid), "-d", "0,1,2", "-Fn").Output()
+	if match := ttyDevice.FindSubmatch(out); match != nil {
+		return string(match[1])
+	}
+	return ""
+}
+
+// sessionFileForTTY reads one breadcrumb. ttys are recycled, so a breadcrumb
+// older than the terminal describes a previous occupant's conversation.
+func sessionFileForTTY(home, tty string, since time.Time) string {
+	crumb := filepath.Join(home, ".omp", "agent", "terminal-sessions", tty)
+	info, err := os.Stat(crumb)
+	if err != nil || info.ModTime().Before(since) {
+		return ""
+	}
+	data, err := os.ReadFile(crumb)
+	if err != nil {
+		return ""
+	}
+	lines := strings.SplitN(string(data), "\n", 3)
+	if len(lines) < 2 || !strings.HasSuffix(lines[1], ".jsonl") {
+		return ""
+	}
+	// A fresh session names its transcript before the first turn creates it.
+	if st, err := os.Stat(lines[1]); err != nil || !st.Mode().IsRegular() {
+		return ""
+	}
+	return lines[1]
+}
+
+// SessionFile returns the transcript behind a terminal as of the last poll.
+func (w *Watcher) SessionFile(address string) string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.sessionFiles[address]
+}
+
 // agentSessionDirFor resolves a terminal's omp session dir when the
 // foreground argv carries no --session-dir (the common hc shape — the
-// window launches a bare `omp`). The process's own file table names the
-// live session JSONL exactly; the cwd→slug convention under
-// ~/.omp/agent/sessions is the fallback for terminals whose pid is gone.
+// window launches a bare `omp`). Local terminals only land here when
+// localSessionFile has no exact answer, so the cwd→slug convention under
+// ~/.omp/agent/sessions is the guess; remote ones ask their own machine.
 func (w *Watcher) agentSessionDirFor(ctx context.Context, address string, full *CoreTerminal) string {
 	if full == nil || full.Foreground == nil {
 		return ""
@@ -43,7 +119,7 @@ func (w *Watcher) agentSessionDirFor(ctx context.Context, address string, full *
 	if strings.Contains(address, "/") {
 		dir = w.remoteSessionDir(ctx, address, pid, full.Foreground.Cwd)
 	} else {
-		dir = localSessionDir(pid, full.Foreground.Cwd)
+		dir = sessionDirFromCwd(full.Foreground.Cwd, os.Getenv("HOME"))
 	}
 	if dir == "" {
 		return ""
@@ -58,39 +134,6 @@ func (w *Watcher) agentSessionDirFor(ctx context.Context, address string, full *
 	state.dir = dir
 	state.dirPid = pid
 	return dir
-}
-
-// localSessionDir asks lsof which session JSONL the omp process holds —
-// exact for the live pid — then falls back to the cwd slug directory.
-func localSessionDir(pid int64, cwd string) string {
-	if pid > 0 {
-		if dir := sessionDirFromLsof(pid); dir != "" {
-			return dir
-		}
-	}
-	return sessionDirFromCwd(cwd, os.Getenv("HOME"))
-}
-
-// sessionDirFromLsof returns the ~/.omp/agent/sessions dir holding the
-// JSONL this pid keeps open, or "" — lsof needs no args filtering here
-// because the session file is the only .jsonl an omp process writes.
-func sessionDirFromLsof(pid int64) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "lsof", "-p",
-		fmt.Sprint(pid), "-Fn").Output()
-	if err != nil {
-		return ""
-	}
-	for _, line := range strings.Split(string(out), "\n") {
-		if strings.HasPrefix(line, "n") && strings.HasSuffix(line, ".jsonl") {
-			if dir := filepath.Dir(line[1:]); strings.HasPrefix(dir,
-				filepath.Join(os.Getenv("HOME"), ".omp", "agent", "sessions")) {
-				return dir
-			}
-		}
-	}
-	return ""
 }
 
 // sessionDirFromCwd maps a cwd to OMP's session-dir slug: the absolute
@@ -206,15 +249,28 @@ func (w *Watcher) sessionMetaFor(ctx context.Context, address, dir string) hcSes
 		}
 		return state.meta
 	}
-	// Local: stat the newest JSONL; incremental read only past the last
-	// complete-line offset, exactly like the legacy resolver.
-	file, modTime, err := newestSessionFile(dir)
+	file, _, err := newestSessionFile(dir)
 	if err != nil {
 		if state != nil {
 			return state.meta
 		}
 		return hcSessionMeta{}
 	}
+	return w.localFileMeta(address, file)
+}
+
+// localFileMeta folds one local transcript's meta: incremental read only past
+// the last complete-line offset, exactly like the legacy resolver.
+func (w *Watcher) localFileMeta(address, file string) hcSessionMeta {
+	state := w.metaStates[address]
+	info, err := os.Stat(file)
+	if err != nil {
+		if state != nil {
+			return state.meta
+		}
+		return hcSessionMeta{}
+	}
+	modTime := info.ModTime()
 	if state != nil && state.file == file && state.modTime.Equal(modTime) {
 		return state.meta
 	}
@@ -225,7 +281,7 @@ func (w *Watcher) sessionMetaFor(ctx context.Context, address, dir string) hcSes
 	}
 	newOffset, got := scanSessionMeta(file, offset, meta)
 	state = &sessionMetaState{
-		dir: dir, file: file, offset: newOffset, modTime: modTime,
+		dir: filepath.Dir(file), file: file, offset: newOffset, modTime: modTime,
 		probed: time.Now(), meta: got, complete: true,
 	}
 	if w.metaStates == nil {
@@ -377,4 +433,3 @@ func (c *Client) execOn(ctx context.Context, machine string, argv ...string) ([]
 	args := append([]string{"exec", "--on", machine, "--timeout", "20", "--"}, argv...)
 	return c.run(ctx, c.CoreBin, args...)
 }
-

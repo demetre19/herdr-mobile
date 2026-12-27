@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -312,15 +313,19 @@ func (c *Client) ServerID(ctx context.Context) (string, error) {
 // TabNew mounts a new tab + terminal in the open window via `herdr-app do`.
 // tab.new lands in the SELECTED space, which can live on a remote machine —
 // callers pass the id of a space local to this machine (pick via
-// LocalSpaceID); with no local space, space.new creates one (its machine
+// ProjectSpaceID); with none, space.new creates one (its machine
 // defaults to this one, unlike tab.new's selected-space semantics).
 // name/folder/argv/task are optional; an error means the window is closed or
-// refused the command.
-func (c *Client) TabNew(ctx context.Context, spaceID, name, folder string, argv []string, task string) error {
+// refused the command. The returned address is the new terminal's.
+func (c *Client) TabNew(ctx context.Context, spaceID, name, folder string, argv []string, task string) (string, error) {
 	args := []string{"do", "tab.new", "--space", spaceID}
 	if spaceID == "" {
-		// space.new names its first tab with --tab, not --name.
+		// space.new names its first tab with --tab, not --name; the space
+		// itself takes the project's name so later launches find it.
 		args = []string{"do", "space.new", "--tab", name}
+		if folder != "" {
+			args = append(args, "--name", filepath.Base(folder))
+		}
 	} else if name != "" {
 		args = append(args, "--name", name)
 	}
@@ -330,7 +335,7 @@ func (c *Client) TabNew(ctx context.Context, spaceID, name, folder string, argv 
 	if len(argv) > 0 {
 		raw, err := json.Marshal(argv)
 		if err != nil {
-			return fmt.Errorf("tab.new argv: %w", err)
+			return "", fmt.Errorf("tab.new argv: %w", err)
 		}
 		args = append(args, "--argv", string(raw))
 	}
@@ -339,38 +344,52 @@ func (c *Client) TabNew(ctx context.Context, spaceID, name, folder string, argv 
 	}
 	out, err := c.run(ctx, c.AppBin, args...)
 	if err != nil {
-		return err
+		return "", err
 	}
 	var payload struct {
-		OK    bool   `json:"ok"`
-		Error string `json:"error"`
+		Terminal string `json:"terminal"`
+		Error    string `json:"error"`
 	}
 	if err := json.Unmarshal(out, &payload); err != nil {
-		return fmt.Errorf("herdr-app do %s: %w", args[1], err)
+		return "", fmt.Errorf("herdr-app do %s: %w", args[1], err)
 	}
 	if payload.Error != "" {
-		return errors.New(payload.Error)
+		return "", errors.New(payload.Error)
 	}
-	return nil
+	return payload.Terminal, nil
 }
 
-// LocalSpaceID returns a window space belonging to this machine — remote
-// machines' spaces carry a federation machine name, local ones have
-// Machine nil. The active local space wins; empty means none is open.
-func LocalSpaceID(spaces []Space) string {
-	fallback := ""
+// ProjectSpaceID returns the local space that holds folder's project, or ""
+// when a new space should be made for it. Launching into whichever space
+// happens to be active files the session under an unrelated project.
+//
+// Space.Folder is not usable here: it is the folder the space was created
+// from and goes stale once its terminals move on. A space is matched by where
+// its first terminal is now (cwds, keyed by terminal address — the same rule
+// the window names spaces by), then by a name equal to the folder's.
+func ProjectSpaceID(spaces []Space, cwds map[string]string, folder string) string {
+	folder = filepath.Clean(folder)
+	name := filepath.Base(folder)
+	byName := ""
 	for _, space := range spaces {
 		if space.Machine != nil {
 			continue
 		}
-		if space.Active {
+		cwd := ""
+		if len(space.Tabs) > 0 && len(space.Tabs[0].Terminals) > 0 {
+			cwd = cwds[space.Tabs[0].Terminals[0].Address]
+		}
+		if cwd != "" && filepath.Clean(cwd) == folder {
 			return space.ID
 		}
-		if fallback == "" {
-			fallback = space.ID
+		// Same name but rooted in a different folder of that name is
+		// another project (…/a/site vs …/b/site).
+		if byName == "" && strings.EqualFold(space.Name, name) &&
+			(cwd == "" || !strings.EqualFold(filepath.Base(cwd), name)) {
+			byName = space.ID
 		}
 	}
-	return fallback
+	return byName
 }
 
 // Terminals lists live + finished terminals from the core daemon. It covers

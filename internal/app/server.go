@@ -508,6 +508,9 @@ func (s *Server) pushTargetCurrent(target protocol.TargetRef) bool {
 		return false
 	}
 	agent, ok := s.state.Agent(target.PaneID)
+	if isHcPaneID(target.PaneID) {
+		agent, ok = s.hcAgent(target.PaneID)
+	}
 	return ok &&
 		agent.TerminalID == target.TerminalID &&
 		agent.SessionID == target.AgentSessionID &&
@@ -1204,7 +1207,12 @@ func (s *Server) Run(ctx context.Context) error {
 				Key: key, Preview: push.PreviewHidden, CreatedAt: now, ExpiresAt: now.Add(time.Minute),
 			})
 			stage := "dropped"
-			if publishErr == nil && published.Queued > 0 {
+			if publishErr == nil && published.Queued == 0 && published.Suppressed == 0 {
+				// Nothing was held back: this device has no subscription here.
+				stage = "not_subscribed"
+			} else if publishErr == nil && published.Suppressed > 0 {
+				stage = "suppressed"
+			} else if publishErr == nil {
 				// The manager's worker performs the network send. Keeping it out
 				// of this command path avoids holding the global queue processor
 				// while one client waits for a push service.
@@ -1226,7 +1234,16 @@ func (s *Server) Run(ctx context.Context) error {
 					// never infer an actionable platform from client JSON.
 					sub.Platform = push.PlatformOther
 					sub.UserAgent = ""
-					ok = s.pushM.Subscribe(sub, inbound.ReplaceEndpoints) == nil
+					subscribeErr := s.pushM.Subscribe(sub, inbound.ReplaceEndpoints)
+					ok = subscribeErr == nil
+					if !ok {
+						// Host only: the endpoint path is a bearer capability.
+						host := ""
+						if endpoint, parseErr := url.Parse(sub.Endpoint); parseErr == nil {
+							host = endpoint.Hostname()
+						}
+						s.logger.Warn("push subscription rejected", "endpoint_host", host, "error", subscribeErr)
+					}
 				}
 			}
 			s.hub.Send(client, map[string]any{"type": "push_subscribed", "ok": ok})
@@ -2202,9 +2219,25 @@ func (s *Server) syncHistoryPanes(agents []*coordinator.AgentState) {
 	}
 }
 
+// conversationAgent returns the pane whose transcript is being read, from
+// whichever lane owns it. An App pane reports no session id of its own; its
+// transcript path is resolved by the hc watcher and stays on the relay.
+func (s *Server) conversationAgent(paneID string) (*coordinator.AgentState, bool) {
+	if !isHcPaneID(paneID) {
+		return s.state.Agent(paneID)
+	}
+	agent, ok := s.hcAgent(paneID)
+	if !ok {
+		return nil, false
+	}
+	resolved := *agent
+	resolved.SessionID = s.hcW.SessionFile(agent.TerminalID)
+	return &resolved, true
+}
+
 func (s *Server) handleConversationHistory(client *transport.ClientConn, inbound protocol.Inbound) {
 	action := "get_conversation_history"
-	agent, exists := s.state.Agent(inbound.PaneID)
+	agent, exists := s.conversationAgent(inbound.PaneID)
 	if !exists {
 		s.sendCommandResult(client, inbound.RequestID, action, false, "failed", "Agent is unavailable", inbound.PaneID, map[string]any{"error_code": "agent_unavailable"})
 		return
@@ -2232,7 +2265,7 @@ func (s *Server) handleConversationHistory(client *transport.ClientConn, inbound
 	if s.conversationHistoryReadObserver != nil {
 		s.conversationHistoryReadObserver()
 	}
-	current, currentExists := s.state.Agent(inbound.PaneID)
+	current, currentExists := s.conversationAgent(inbound.PaneID)
 	if !currentExists || s.state.Generation(inbound.PaneID) != generation ||
 		!sameConversationTuple(agent, current) {
 		s.sendCommandResult(client, inbound.RequestID, action, false, "failed", "Agent changed while conversation history was loading", inbound.PaneID, map[string]any{"error_code": "agent_changed"})
@@ -2254,7 +2287,7 @@ func (s *Server) handleConversationEntry(client *transport.ClientConn, inbound p
 		fail("Entry id is required", "entry_id_required")
 		return
 	}
-	agent, exists := s.state.Agent(inbound.PaneID)
+	agent, exists := s.conversationAgent(inbound.PaneID)
 	if !exists {
 		fail("Agent is unavailable", "agent_unavailable")
 		return

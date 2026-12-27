@@ -137,6 +137,12 @@
       const verb = selectedTestState.result === 'queued' ? 'queued' : 'accepted';
       return `The relay service ${verb} the test. This does not confirm that the phone displayed it.`;
     }
+    if (selectedTestState.status === 'rejected' && selectedTestState.code === 'not_subscribed') {
+      return 'This phone could not register with that computer. Check that notifications are allowed for Herdr in Android settings, then stop and enable push here.';
+    }
+    if (selectedTestState.status === 'rejected' && selectedTestState.code === 'suppressed') {
+      return 'Test notifications are switched off or snoozed for this device.';
+    }
     if (selectedTestState.status === 'rejected') return `The relay could not accept the test (${selectedTestState.code}).`;
     return 'A test reports relay service acceptance only; it cannot confirm handset display or human delivery.';
   });

@@ -49,6 +49,10 @@ type Watcher struct {
 	// devinStates caches per-terminal devin session resolution (session id
 	// stable per foreground pid, model re-read on a TTL).
 	devinStates map[string]*devinMetaState
+	// ttys is poll-only state for localSessionFile; sessionFiles is its
+	// published result, guarded by mu.
+	ttys         map[string]ttyEntry
+	sessionFiles map[string]string
 	// records is the live terminal store fed by `hc events` — the core's
 	// own inventory primitive. While streamLive, polls read these full
 	// records (labels, foreground, status) instead of per-terminal `hc get`.
@@ -63,7 +67,7 @@ type Watcher struct {
 	// semantics as fgProbed — without it a genuinely unlabeled stray shell
 	// would cost one get per poll forever.
 	labelProbed map[string]bool
-	streamLive bool
+	streamLive  bool
 	// pollMu serializes interval ticks and event-wake polls.
 	pollMu sync.Mutex
 	// wake fires poll ahead of the interval after any event, debounced so a
@@ -86,14 +90,16 @@ const (
 
 func NewWatcher(client *Client, hostname string, logger *slog.Logger) *Watcher {
 	return &Watcher{
-		client:     client,
-		hostname:   hostname,
-		interval:   5 * time.Second,
-		records:    map[string]*CoreTerminal{},
-		dirtyAddrs: map[string]bool{},
+		client:      client,
+		hostname:    hostname,
+		interval:    5 * time.Second,
+		wake:        make(chan struct{}, 1),
+		records:     map[string]*CoreTerminal{},
+		dirtyAddrs:  map[string]bool{},
 		fgProbed:    map[string]bool{},
 		labelProbed: map[string]bool{},
-		logger:     logger,
+		ttys:        map[string]ttyEntry{},
+		logger:      logger,
 	}
 }
 
@@ -127,6 +133,15 @@ func (w *Watcher) Agent(paneID string) (*coordinator.AgentState, bool) {
 	return nil, false
 }
 
+// Wake asks for an early poll — after a window command (rename, close,
+// launch), which the core's event stream does not report.
+func (w *Watcher) Wake() {
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
+}
+
 // Terminal returns the live record for a core address from the events-fed
 // store — dims, labels, foreground — without spawning `hc get`.
 func (w *Watcher) Terminal(address string) (*CoreTerminal, bool) {
@@ -139,7 +154,6 @@ func (w *Watcher) Terminal(address string) (*CoreTerminal, bool) {
 // Run polls until ctx ends. Poll failures keep the last good snapshot but mark
 // availability false only when both the window and the core are unreachable.
 func (w *Watcher) Run(ctx context.Context) {
-	w.wake = make(chan struct{}, 1)
 	go w.runEvents(ctx)
 	w.poll(ctx)
 	ticker := time.NewTicker(w.interval)
@@ -458,6 +472,7 @@ func (w *Watcher) poll(ctx context.Context) {
 	const getLimit = 24
 	fetched := 0
 	requeue := map[string]bool{}
+	sessionFiles := map[string]string{}
 	for _, a := range agents {
 		full := byAddress[a.TerminalID]
 		needsGet := full == nil || dirty[a.TerminalID] || !streamLive ||
@@ -521,24 +536,34 @@ func (w *Watcher) poll(ctx context.Context) {
 		role, model, effort := AgentFlags(argv)
 		if a.Agent == "omp" {
 			// Window tabs launch `omp` bare — no --session-dir in argv —
-			// so resolve the dir from the foreground process (lsof on
-			// the live pid, else the cwd→slug convention) before giving
-			// up on the JSONL scan.
-			dir := SessionDir(argv)
-			if dir == "" {
-				dir = w.agentSessionDirFor(ctx, a.TerminalID, full)
+			// so prefer the exact transcript of this terminal, and only
+			// guess by folder when there is no proof of which one it is.
+			var meta hcSessionMeta
+			file := ""
+			if !IsRemoteAddress(a.TerminalID) {
+				file = w.localSessionFile(ctx, a.TerminalID, full)
 			}
-			if dir != "" {
-				meta := w.sessionMetaFor(ctx, a.TerminalID, dir)
-				if meta.roleLive {
-					role = meta.role
+			if file != "" {
+				sessionFiles[a.TerminalID] = file
+				a.ConversationHistoryAvailable = true
+				meta = w.localFileMeta(a.TerminalID, file)
+			} else {
+				dir := SessionDir(argv)
+				if dir == "" {
+					dir = w.agentSessionDirFor(ctx, a.TerminalID, full)
 				}
-				if meta.model != "" {
-					model = meta.model
+				if dir != "" {
+					meta = w.sessionMetaFor(ctx, a.TerminalID, dir)
 				}
-				if meta.effort != "" {
-					effort = meta.effort
-				}
+			}
+			if meta.roleLive {
+				role = meta.role
+			}
+			if meta.model != "" {
+				model = meta.model
+			}
+			if meta.effort != "" {
+				effort = meta.effort
 			}
 			if role == "" {
 				role = "default"
@@ -557,6 +582,9 @@ func (w *Watcher) poll(ctx context.Context) {
 		a.AgentEffort = effort
 	}
 
+	w.mu.Lock()
+	w.sessionFiles = sessionFiles
+	w.mu.Unlock()
 	if len(requeue) > 0 {
 		w.mu.Lock()
 		for addr := range requeue {

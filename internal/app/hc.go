@@ -90,6 +90,12 @@ func (s *Server) publishHcInventory() {
 	}
 	snap := s.hcW.Current()
 	s.publishHcTransitions(snap)
+	// The push queue is held until an inventory has vouched for recovered
+	// events. A machine whose legacy server is gone never gets one from that
+	// lane, which would hold every notification forever.
+	if s.state.InventorySnapshot().Status["state"] == "error" {
+		s.reconcileRecoveredPush(context.Background(), nil)
+	}
 	s.hub.Broadcast(hcInventoryMessage(snap))
 }
 
@@ -129,9 +135,12 @@ func (s *Server) publishHcTransitions(snap hc.Snapshot) {
 				fmt.Sprintf("hc-attn-%d", time.Now().UnixNano()), 0, category, preview)
 		default:
 			if agent.Status == "done" || agent.Status == "finished" {
+				// Publishing retracts the pane's older pushes itself; the
+				// resolve below would cancel this one before it is sent.
 				s.publishAgentPush(ctx, agent,
 					fmt.Sprintf("hc-finished-%d", time.Now().UnixNano()), 0,
 					push.CategoryFinished, push.PreviewBrief)
+				continue
 			}
 			// Leaving blocked → retract the outstanding attention push.
 			if err := s.pushM.ResolvePaneID(ctx, agent.PaneID, ""); err != nil {
@@ -363,6 +372,12 @@ func (s *Server) dispatchHcCommand(ctx context.Context, client *transport.Client
 	case "pane_applied":
 		s.handlePaneApplied(client, msg)
 		return
+	case "get_conversation_history":
+		s.handleConversationHistory(client, inbound)
+		return
+	case "conversation_entry":
+		s.handleConversationEntry(client, inbound)
+		return
 	}
 
 	if s.hcC == nil {
@@ -536,6 +551,24 @@ func (s *Server) dispatchHcCommand(ctx context.Context, client *transport.Client
 			fail(hcSendError(err))
 			return
 		}
+		s.hcW.Wake()
+		s.sendCommandResult(client, inbound.RequestID, action, true, "completed", "", inbound.PaneID, nil)
+	case "workspace_rename":
+		agent, ok := s.hcAgent(inbound.PaneID)
+		if !ok || agent.WorkspaceID == "" || strings.HasPrefix(agent.WorkspaceID, "hc-core:") {
+			fail("That workspace no longer exists")
+			return
+		}
+		label := strings.TrimSpace(inbound.Label)
+		if label == "" {
+			fail("Nothing to rename to")
+			return
+		}
+		if err := s.hcC.Do(ctx, "space.rename", "--id", agent.WorkspaceID, "--name", label); err != nil {
+			fail(hcSendError(err))
+			return
+		}
+		s.hcW.Wake()
 		s.sendCommandResult(client, inbound.RequestID, action, true, "completed", "", inbound.PaneID, nil)
 	case "workspace_close":
 		// Closing an hc space == `herdr-app do space.close --confirmed`
@@ -551,10 +584,11 @@ func (s *Server) dispatchHcCommand(ctx context.Context, client *transport.Client
 			fail("Core terminals are stopped individually")
 			return
 		}
-		if err := s.hcC.Do(ctx, "space.close", "--id", agent.WorkspaceID, "--confirmed"); err != nil {
+		if err := s.hcC.Do(ctx, "space.close", "--id", agent.WorkspaceID, "--confirmed", "true"); err != nil {
 			fail(hcSendError(err))
 			return
 		}
+		s.hcW.Wake()
 		s.sendCommandResult(client, inbound.RequestID, action, true, "completed", "", inbound.PaneID, nil)
 	case "answer_question", "navigate_question", "clarify_question":
 		// Same flow as the legacy lane: read → parse → verify the
@@ -710,11 +744,28 @@ func (s *Server) handleHcLaunch(ctx context.Context, client *transport.ClientCon
 		fail("That agent profile is unavailable on this relay")
 		return
 	}
-	spaceID := hc.LocalSpaceID(s.hcSnapshot().Spaces)
-	if err := s.hcC.TabNew(ctx, spaceID, name, folder, profile.Argv, task); err != nil {
+	snap := s.hcSnapshot()
+	// The snapshot can be a poll old; a space opened by the previous launch
+	// must be visible to this one or the project gets a second space.
+	spaces, err := s.hcC.Topology(ctx)
+	if err != nil {
 		fail(hcSendError(err))
 		return
 	}
+	cwds := make(map[string]string, len(snap.Agents))
+	for _, agent := range snap.Agents {
+		cwds[agent.TerminalID] = agent.Cwd
+	}
+	address, err := s.hcC.TabNew(ctx, hc.ProjectSpaceID(spaces, cwds, folder), name, folder, profile.Argv, task)
+	if err != nil {
+		fail(hcSendError(err))
+		return
+	}
+	s.hcW.Wake()
+	paneID := ""
+	if address != "" {
+		paneID = hc.PanePrefix + address
+	}
 	s.sendCommandResult(client, inbound.RequestID, "hc_launch", true, "completed", "", "",
-		map[string]any{"name": name, "cwd": folder})
+		map[string]any{"name": name, "cwd": folder, "pane_id": paneID})
 }

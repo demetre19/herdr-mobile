@@ -67,6 +67,17 @@ export function tabName(agent: Partial<Agent>): string {
   return String(agent.tab_label || agent.name || '').trim();
 }
 
+/**
+ * Heading for a session. Herdr numbers unnamed tabs, and a bare "1" says
+ * nothing, so those are titled by their project instead.
+ */
+export function sessionTitle(agent: Partial<Agent>, label = tabName(agent)): string {
+  if (label && !/^\d+$/.test(label)) return label;
+  const project = String(agent.project || '');
+  if (!project) return label || displayName(agent);
+  return label && label !== '1' ? `${project} · ${label}` : project;
+}
+
 export function sessionName(agent: Partial<Agent>): string {
   if (Object.prototype.hasOwnProperty.call(agent, 'session_name')) {
     return String(agent.session_name || '').trim();

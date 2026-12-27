@@ -24,6 +24,7 @@ func snapshotFingerprint(s Snapshot) string {
 		Effort      string `json:"e"`
 		Attention   string `json:"at"`
 		Prompt      string `json:"pr"`
+		History     bool   `json:"h"`
 	}
 	agents := make([]agentKey, 0, len(s.Agents))
 	for _, a := range s.Agents {
@@ -37,6 +38,7 @@ func snapshotFingerprint(s Snapshot) string {
 			Cwd: a.Cwd, Focused: a.Focused,
 			Role: a.AgentRole, Model: a.AgentModel, Effort: a.AgentEffort,
 			Attention: string(a.AttentionKind), Prompt: a.Prompt,
+			History: a.ConversationHistoryAvailable,
 		})
 	}
 	encoded, err := json.Marshal(struct {

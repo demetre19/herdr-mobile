@@ -142,9 +142,28 @@
   resolves `profile_id` through `profiles.Resolver.Profile().Argv` (same
   catalog as `agent_start`), then `Client.TabNew`. **`tab.new` lands in the
   app's SELECTED space, which can live on a remote machine** — always pass
-  `hc.LocalSpaceID` (a `Machine == nil` space, active first); empty →
-  `space.new` which defaults to the local machine (`--tab` names it, not
-  `--name`). Capability `hc_launch` rides the same `hcW != nil` gate as
+  `hc.ProjectSpaceID` (v1.0.60): the local space whose first terminal is in
+  the chosen folder, else one named after it; empty → `space.new --name
+  <folder>`. Never fall back to the active space (sessions piled up under an
+  unrelated project) and never match on `Space.Folder` (it goes stale).
+  `tab.new`/`space.new` answer `{space, tab, terminal}`; the phone opens that
+  terminal. Boolean flags need a value: `space.close --confirmed true`.
+- **Transcripts (v1.0.60):** a local OMP terminal's session JSONL comes from
+  `~/.omp/agent/terminal-sessions/<tty>` (`localSessionFile`), ignored when
+  older than the terminal because ttys are recycled. Never use "newest file in
+  the folder" for content: several agents share a project. The path stays on
+  the relay (`Watcher.SessionFile`); the agent record only carries
+  `conversation_history_available`.
+- **Compaction (v1.0.60):** OMP answers a compaction with `ESC[2J ESC[3J` and
+  repaints almost nothing, so the text is gone from the core as well. The phone
+  keeps its rows (`frontend/src/lib/scrollback.ts`); the transcript is the only
+  complete copy.
+- **Push (v1.0.60):** `publishAgentPush` already retracts the pane's older
+  events; calling `ResolvePaneID(pane, "")` after it cancels the new one.
+  Targets resolve in both lanes (`pushTargetCurrent`, `App.svelte`). Chrome
+  issues `jmt17.google.com` endpoints and answers `permanently-removed.invalid`
+  for a retired subscription: the phone renews once when an endpoint is dead or
+  the relay refuses it, and the relay logs the refused host. Capability `hc_launch` rides the same `hcW != nil` gate as
   `hc_view`.
 - hc pane ids are `hc:<address>`; `server.go` intercepts them before the
   action switch and `dispatchHcCommand` (`internal/app/hc.go`) routes

@@ -337,7 +337,8 @@ func validPushEndpoint(raw string) bool {
 	}
 	host := strings.ToLower(strings.TrimSuffix(endpoint.Hostname(), "."))
 	switch host {
-	case "fcm.googleapis.com", "android.googleapis.com", "updates.push.services.mozilla.com",
+	// Chrome is moving FCM web push to jmt17.google.com.
+	case "fcm.googleapis.com", "jmt17.google.com", "android.googleapis.com", "updates.push.services.mozilla.com",
 		"push.services.mozilla.com", "web.push.apple.com":
 		return true
 	default:

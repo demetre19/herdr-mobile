@@ -9,12 +9,29 @@
     approvalOptions,
     approvalPromptPreview,
     displayName,
+    hostLabel,
     questionInteraction,
+    sessionTitle,
     shortModelLabel,
     tabName,
     worktreeTailStart,
   } from '$lib/agents';
-  import { pinnedConversations, pinnedHcSpaces, prunePinnedHcSpaces, togglePinnedConversation, togglePinnedHcSpace, persistHcDisclosure } from '$lib/preferences';
+  import {
+    hcOrder,
+    mergeVisibleOrder,
+    persistHcDisclosure,
+    pinnedConversations,
+    pinnedHcSpaces,
+    prunePinnedHcSpaces,
+    reorderHc,
+    reorderPinnedConversations,
+    reorderPinnedHcSpaces,
+    sortByOrder,
+    togglePinnedConversation,
+    togglePinnedHcSpace,
+  } from '$lib/preferences';
+  import { DragReorder } from '$lib/drag-reorder.svelte';
+  import { federatedMachine, machineTone } from '$lib/machines';
   import { homeRelativePath } from '$lib/workspaces';
   import AgentLogo from './AgentLogo.svelte';
   import AppDialog from './ui/AppDialog.svelte';
@@ -60,7 +77,7 @@
         if (pinned.has(agent.pane_id)) out.push(agent);
       }
     }
-    return out;
+    return sortByOrder(out, $pinnedConversations, (agent) => agent.pane_id);
   });
 
   let relativeNow = $state(Date.now());
@@ -233,7 +250,7 @@
         if (agent && visible(agent, relayId)) rows.push({ tab, agent });
       }
     }
-    return rows;
+    return sortByOrder(rows, $hcOrder, (row) => row.agent.pane_id);
   }
 
   // Synthetic "hc-core:<address>" spaces mark terminals the window does not
@@ -288,95 +305,54 @@
     for (const [machine, groups] of [...byMachine.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
       out.push({ machine, groups });
     }
-    return out;
+    return out.map(({ machine, groups }) => ({ machine, groups: sortByOrder(groups, $hcOrder, (group) => group.key) }));
   }
 
-  // Hold-to-close: a long press on a card offers agent_stop (hc kill) with a
-  // confirm, mirroring the legacy list's hold gesture. Holding a space
-  // summary offers workspace_close (`herdr-app do space.close`), the same
-  // gesture legacy workspaces use.
-  const CLOSE_PRESS_MS = 550;
-  const CLOSE_SLOP_PX = 12;
-  type CloseTarget = { agent: Agent; kind: 'agent' | 'space'; label?: string };
-  let closeDialogOpen = $state(false);
-  let closeTarget = $state<CloseTarget | null>(null);
-  let closeBusy = $state(false);
-  let suppressOpen = $state(false);
-  function closePress(node: HTMLElement, target: CloseTarget) {
-    let current = target;
-    let timer = 0;
-    let pointerId = -1;
-    let startX = 0;
-    let startY = 0;
+  // Hold a card or a workspace header to lift it: drag to reorder, or let go
+  // in place for its menu (rename, stop/close).
+  const dragging = new DragReorder();
+  const PINNED_AGENTS = 'pinned-agents';
+  const PINNED_SPACES = 'pinned-spaces';
+  type MenuTarget = { agent: Agent; kind: 'agent' | 'space'; label: string };
+  let menuOpen = $state(false);
+  let menuTarget = $state<MenuTarget | null>(null);
+  let menuName = $state('');
+  let menuBusy = $state(false);
 
-    function reset() {
-      if (timer) { clearTimeout(timer); timer = 0; }
-      pointerId = -1;
-    }
-    function onPointerDown(event: PointerEvent) {
-      suppressOpen = false;
-      if (!event.isPrimary || event.button !== 0 || closeDialogOpen || closeBusy) return;
-      pointerId = event.pointerId;
-      startX = event.clientX;
-      startY = event.clientY;
-      timer = window.setTimeout(() => {
-        timer = 0;
-        suppressOpen = true;
-        navigator.vibrate?.(12);
-        closeTarget = current;
-        closeDialogOpen = true;
-      }, CLOSE_PRESS_MS);
-    }
-    function onPointerMove(event: PointerEvent) {
-      if (event.pointerId !== pointerId) return;
-      if (Math.hypot(event.clientX - startX, event.clientY - startY) > CLOSE_SLOP_PX) reset();
-    }
-    function onPointerEnd(event: PointerEvent) {
-      if (event.pointerId === pointerId) reset();
-    }
-    function onClick(event: MouseEvent) {
-      if (!suppressOpen) return;
-      suppressOpen = false;
-      event.preventDefault();
-      event.stopPropagation();
-    }
-    node.addEventListener('pointerdown', onPointerDown);
-    node.addEventListener('pointermove', onPointerMove);
-    node.addEventListener('pointerup', onPointerEnd);
-    node.addEventListener('pointercancel', onPointerEnd);
-    node.addEventListener('click', onClick, true);
-    return {
-      update(next: CloseTarget) { current = next; },
-      destroy() {
-        node.removeEventListener('pointerdown', onPointerDown);
-        node.removeEventListener('pointermove', onPointerMove);
-        node.removeEventListener('pointerup', onPointerEnd);
-        node.removeEventListener('pointercancel', onPointerEnd);
-        node.removeEventListener('click', onClick, true);
-        reset();
-      },
-    };
+  function openMenu(target: MenuTarget) {
+    menuTarget = target;
+    menuName = target.label;
+    menuOpen = true;
   }
 
-  async function confirmClose() {
-    const target = closeTarget;
-    if (!target || closeBusy) return;
-    closeBusy = true;
+  async function runMenu(payload: Record<string, unknown>, done: string) {
+    if (!menuTarget || menuBusy) return;
+    menuBusy = true;
     try {
-      if (target.kind === 'space') {
-        await relayStore.sendToAgent(target.agent, { type: 'workspace_close' });
-        relayStore.showToast(`Closed ${target.label || 'space'}.`);
-      } else {
-        await relayStore.sendToAgent(target.agent, { type: 'agent_stop' });
-        relayStore.showToast(`Stopped ${displayName(target.agent)}.`);
-      }
-      closeDialogOpen = false;
-      closeTarget = null;
+      await relayStore.sendToAgent(menuTarget.agent, payload);
+      relayStore.showToast(done);
+      menuOpen = false;
     } catch (error) {
       relayStore.showToast((error as Error).message, true);
     } finally {
-      closeBusy = false;
+      menuBusy = false;
     }
+  }
+
+  function rename(event: SubmitEvent) {
+    event.preventDefault();
+    const name = menuName.trim();
+    if (!name) return;
+    void runMenu(menuTarget?.kind === 'space'
+      ? { type: 'workspace_rename', label: name }
+      : { type: 'agent_rename', name }, `Renamed to ${name}.`);
+  }
+
+  function stop() {
+    void runMenu(
+      { type: menuTarget?.kind === 'space' ? 'workspace_close' : 'agent_stop' },
+      `${menuTarget?.kind === 'space' ? 'Closed' : 'Stopped'} ${menuTarget?.label}.`,
+    );
   }
 
   async function respond(agent: Agent, index: number, total: number, option: string) {
@@ -390,7 +366,13 @@
   </svg>
 {/snippet}
 
-{#snippet hcCard(agent: Agent, relayId: string, label: string | null, showMachine: boolean)}
+{#snippet machineTag(relayId: string, machine: string, label: string)}
+  <span class={`machine-tag machine-tone-${machineTone(relays, relayId, machine)}`}>{label}</span>
+{/snippet}
+
+{#snippet hcCard(agent: Agent, relayId: string, label: string | null, showMachine: boolean, list: string)}
+  {@const title = sessionTitle(agent, label || tabName(agent))}
+  {@const machine = federatedMachine(agent)}
   {@const interaction = questionInteraction(agent)}
   {@const options = approvalOptions(agent)}
   {@const group = agentStatusGroup(agent)}
@@ -403,14 +385,28 @@
   {@const hcRelayId = agent.relay_id || relayId}
   {@const hcInventory = $hcInventories.get(hcRelayId)}
   {@const inventoryReady = !hcInventory || hcInventory.state !== 'error'}
-  <article class:blocked class="agent-card compact-agent-card" class:stale={!inventoryReady} class:card-live={tone === 'success'}>
+  <article class:blocked class="agent-card compact-agent-card" class:stale={!inventoryReady} class:card-live={tone === 'success'}
+    class:pin-dragging={dragging.active(list, agent.pane_id)}
+    data-drag-list={list}
+    data-drag-key={agent.pane_id}
+    style:transform={dragging.shift(list, agent.pane_id)}
+  >
     <button
       class="agent-open"
-      aria-label={`Open ${label || tabName(agent) || displayName(agent)} on ${relayId}`}
+      aria-label={`Open ${title} on ${machine || hostLabel(agent)}`}
       disabled={!inventoryReady}
-      title={!inventoryReady ? 'This terminal is unavailable until the relay recovers.' : 'Hold to stop this terminal.'}
-      use:closePress={{ agent, kind: 'agent' }}
-      onclick={() => { if (!suppressOpen) onopen(agent); }}
+      title={!inventoryReady ? 'This terminal is unavailable until the relay recovers.' : 'Hold to move, rename or stop. Alt+arrow keys also move it.'}
+      aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
+      use:dragging.press={{
+        list,
+        key: agent.pane_id,
+        onhold: () => openMenu({ agent, kind: 'agent', label: title }),
+        oncommit: (order) => {
+          if (list === PINNED_AGENTS) reorderPinnedConversations(mergeVisibleOrder($pinnedConversations, order));
+          else reorderHc(order);
+        },
+      }}
+      onclick={() => onopen(agent)}
     >
       <span class="agent-identity">
         <AgentLogo agent={agent.agent} />
@@ -418,7 +414,7 @@
       </span>
       <span class="agent-copy">
         <span class="agent-title-row">
-          <span class="agent-tab-name">{label || tabName(agent) || displayName(agent)}{#if showMachine && agent.terminal_id?.includes('/')} <span class="host-badge">@{agent.terminal_id.split('/')[0]}</span>{/if}</span>
+          <span class="agent-tab-name">{title}{#if showMachine} {@render machineTag(relayId, machine, machine || hostLabel(agent))}{/if}</span>
           {#if age}
             <time class="agent-age" datetime={new Date(agentLastActiveAt(agent)).toISOString()} title={new Date(agentLastActiveAt(agent)).toLocaleString()}>{age}</time>
           {/if}
@@ -487,13 +483,26 @@
         <h2 class="section-heading">Pinned</h2>
         {#each pinnedSpaceGroups as group (group.key)}
           {@const dKey = `${group.key}:pinned`}
-          <details class="workspace-card" open={disclosureOpen(dKey)} ontoggle={(event) => rememberDisclosure(dKey, event)}>
+          <details
+            class="workspace-card"
+            class:pin-dragging={dragging.active(PINNED_SPACES, group.key)}
+            data-drag-list={PINNED_SPACES}
+            data-drag-key={group.key}
+            style:transform={dragging.shift(PINNED_SPACES, group.key)}
+            open={disclosureOpen(dKey)}
+            ontoggle={(event) => rememberDisclosure(dKey, event)}
+          >
             <summary
-              title="Hold to close this space."
-              use:closePress={{ agent: group.rows[0].agent, kind: 'space', label: group.space.name || 'Space' }}
+              title="Hold to move, rename or close. Alt+arrow keys also move it."
+              use:dragging.press={{
+                list: PINNED_SPACES,
+                key: group.key,
+                onhold: () => openMenu({ agent: group.rows[0].agent, kind: 'space', label: group.space.name || 'Space' }),
+                oncommit: reorderPinnedHcSpaces,
+              }}
             >
               <span class="agent-project">{group.space.name || 'Space'}</span>
-              {#if group.space.machine}<span class="agent-count">@{group.space.machine}</span>{/if}
+              {@render machineTag(group.relayId, group.space.machine || '', group.space.machine || hostLabel(group.rows[0].agent))}
               <button
                 type="button"
                 class="workspace-pin pinned"
@@ -507,7 +516,7 @@
             </summary>
             <div class="agent-grid compact-agent-grid">
               {#each group.rows.filter((row) => !pinned.has(row.agent.pane_id)) as row (row.agent.pane_id)}
-                {@render hcCard(row.agent, group.relayId, row.tab.name || null, false)}
+                {@render hcCard(row.agent, group.relayId, row.tab.name || null, false, `in:${group.key}`)}
               {/each}
             </div>
           </details>
@@ -516,7 +525,7 @@
           <div class="workspace-grid">
             <div class="agent-grid compact-agent-grid">
               {#each pinnedAgents as agent (agent.pane_id)}
-                {@render hcCard(agent, agent.relay_id, null, true)}
+                {@render hcCard(agent, agent.relay_id, null, true, PINNED_AGENTS)}
               {/each}
             </div>
           </div>
@@ -526,7 +535,7 @@
     {#each sections as section (section.relayId)}
       <section class="agent-section">
         <h2 class="section-heading">
-          {section.label}
+          {@render machineTag(section.relayId, '', section.label)}
           {#if !section.connected}
             <span class="agent-count">offline</span>
           {:else if section.inventory.state === 'error'}
@@ -549,14 +558,28 @@
           <div class="workspace-grid">
             {#each machineBlocks as block (block.machine || 'local')}
               {#if block.machine}
-                <h3 class="machine-heading" aria-label={`Remote machine ${block.machine}`}>@{block.machine}</h3>
+                <h3 class="machine-heading" aria-label={`Remote machine ${block.machine}`}>{@render machineTag(section.relayId, block.machine, `@${block.machine}`)}</h3>
               {/if}
+              {@const list = `spaces:${section.relayId}:${block.machine}`}
               {#each block.groups as group (group.key)}
                 {@const dKey = group.key}
-                <details class="workspace-card" open={disclosureOpen(dKey)} ontoggle={(event) => rememberDisclosure(dKey, event)}>
+                <details
+                  class="workspace-card"
+                  class:pin-dragging={dragging.active(list, group.key)}
+                  data-drag-list={list}
+                  data-drag-key={group.key}
+                  style:transform={dragging.shift(list, group.key)}
+                  open={disclosureOpen(dKey)}
+                  ontoggle={(event) => rememberDisclosure(dKey, event)}
+                >
                   <summary
-                    title="Hold to close this space."
-                    use:closePress={{ agent: group.rows[0].agent, kind: 'space', label: group.space.name || 'Space' }}
+                    title="Hold to move, rename or close. Alt+arrow keys also move it."
+                    use:dragging.press={{
+                      list,
+                      key: group.key,
+                      onhold: () => openMenu({ agent: group.rows[0].agent, kind: 'space', label: group.space.name || 'Space' }),
+                      oncommit: reorderHc,
+                    }}
                   >
                     <span class="agent-project">{group.space.name || 'Space'}</span>
                     {#if group.space.machine}<span class="agent-count">@{group.space.machine}</span>{/if}
@@ -574,7 +597,7 @@
                   </summary>
                   <div class="agent-grid compact-agent-grid">
                     {#each group.rows.filter((row) => !pinned.has(row.agent.pane_id)) as row (row.agent.pane_id)}
-                      {@render hcCard(row.agent, group.relayId, row.tab.name || null, false)}
+                      {@render hcCard(row.agent, group.relayId, row.tab.name || null, false, `in:${group.key}`)}
                     {/each}
                   </div>
                 </details>
@@ -590,7 +613,7 @@
                 </summary>
                 <div class="agent-grid compact-agent-grid">
                   {#each coreAgents.filter((a) => !pinned.has(a.pane_id)) as agent (agent.pane_id)}
-                    {@render hcCard(agent, section.relayId, agent.name || null, true)}
+                    {@render hcCard(agent, section.relayId, agent.name || null, true, `in:${coreKey}`)}
                   {/each}
                 </div>
               </details>
@@ -605,18 +628,24 @@
 </main>
 
 <AppDialog
-  id="hc-view-close"
-  bind:open={closeDialogOpen}
-  title={closeTarget?.kind === 'space'
-    ? `Close ${closeTarget.label || 'space'}?`
-    : `Stop ${closeTarget ? (tabName(closeTarget.agent) || displayName(closeTarget.agent)) : 'terminal'}?`}
-  description={closeTarget?.kind === 'space'
-    ? 'Closes the space and ends every terminal inside it.'
-    : 'Ends the program running in this terminal.'}
+  id="hc-view-menu"
+  bind:open={menuOpen}
+  title={menuTarget?.label || ''}
+  description={menuTarget?.kind === 'space'
+    ? 'Workspace. Hold and drag its header to move it.'
+    : 'Session. Hold and drag its card to move it.'}
 >
+  <form class="form-stack" onsubmit={rename}>
+    <label for="hc-menu-name">Name</label>
+    <input id="hc-menu-name" bind:value={menuName} required maxlength="64" autocomplete="off" />
+    <Button type="submit" disabled={menuBusy || !menuName.trim() || menuName.trim() === menuTarget?.label}>Rename</Button>
+  </form>
+  <p class="hint">{menuTarget?.kind === 'space'
+    ? 'Closing ends every session inside this workspace.'
+    : 'Stopping ends the program running in this session.'}</p>
   <div class="dialog-actions">
-    <Button variant="secondary" disabled={closeBusy} onclick={() => { closeDialogOpen = false; }}>Cancel</Button>
-    <Button variant="danger" disabled={closeBusy} onclick={confirmClose}>{closeBusy ? (closeTarget?.kind === 'space' ? 'Closing…' : 'Stopping…') : (closeTarget?.kind === 'space' ? 'Close' : 'Stop')}</Button>
+    <Button variant="secondary" disabled={menuBusy} onclick={() => { menuOpen = false; }}>Cancel</Button>
+    <Button variant="danger" disabled={menuBusy} onclick={stop}>{menuTarget?.kind === 'space' ? 'Close workspace' : 'Stop session'}</Button>
   </div>
 </AppDialog>
 

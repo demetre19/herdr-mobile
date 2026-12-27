@@ -176,7 +176,6 @@ esac`
 	}
 }
 
-
 func paneIDs(agents []*coordinator.AgentState) []string {
 	ids := make([]string, 0, len(agents))
 	for _, a := range agents {
@@ -208,33 +207,50 @@ func TestSnapshotFingerprintDetectsVisibleChanges(t *testing.T) {
 	}
 }
 
-func TestLocalSpaceIDPinsThisMachine(t *testing.T) {
-	remote := "macbookpro-codex"
-	local := Space{ID: "sp1", Name: "~"}
-	remoteSpace := Space{ID: "sp2", Name: "prd", Machine: &remote}
-	if got := LocalSpaceID([]Space{remoteSpace, local}); got != "sp1" {
-		t.Fatalf("local space = %q, want sp1", got)
+func TestProjectSpaceIDFilesLaunchUnderItsProject(t *testing.T) {
+	remote := "macbook"
+	space := func(id, name, folder, terminal string, machine *string, active bool) Space {
+		return Space{ID: id, Name: name, Folder: folder, Machine: machine, Active: active,
+			Tabs: []Tab{{Terminals: []Terminal{{Address: terminal}}}}}
 	}
-	if got := LocalSpaceID([]Space{remoteSpace}); got != "" {
-		t.Fatalf("remote-only topology = %q, want empty (space.new path)", got)
+	// Mirrors the live window: every Space.Folder is stale.
+	spaces := []Space{
+		space("chess", "open-chess", "/Users/a", "t47", nil, true),
+		space("apiary", "Apiary", "/dev/open-chess", "t4f", nil, false),
+		space("named", "Massive", "", "t41", nil, false),
+		space("remote", "FrankenKey", "/dev/FrankenKey", "macbook/t1", &remote, false),
 	}
-	if got := LocalSpaceID(nil); got != "" {
-		t.Fatalf("empty topology = %q", got)
+	cwds := map[string]string{
+		"t47": "/dev/open-chess", "t4f": "/dev/Apiary", "t41": "/dev/Massive/app",
+		"macbook/t1": "/dev/FrankenKey",
+	}
+	for folder, want := range map[string]string{
+		"/dev/open-chess":  "chess",
+		"/dev/open-chess/": "chess",
+		"/dev/Apiary":      "apiary",
+		"/dev/Massive":     "named", // its first terminal moved into a subfolder
+		"/dev/FrankenKey":  "",      // only exists on another machine
+		"/other/Apiary":    "",      // same name, different project
+		"/Users/a":         "",
+	} {
+		if got := ProjectSpaceID(spaces, cwds, folder); got != want {
+			t.Errorf("%s -> %q, want %q", folder, got, want)
+		}
 	}
 }
 
 func TestTabNewPinsSpaceAndRunsDo(t *testing.T) {
-	// A recorder binary: captures argv, answers {"ok":true}.
+	// A recorder binary: captures argv, answers like the window does.
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "herdr-app")
 	rec := filepath.Join(dir, "args.txt")
-	script := "#!/bin/sh\nprintf '%s\n' \"$@\" > '" + rec + "'\necho '{\"ok\":true}'\n"
+	script := "#!/bin/sh\nprintf '%s\n' \"$@\" > '" + rec + "'\necho '{\"terminal\":\"t9\"}'\n"
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	c := NewClient(bin, bin)
-	if err := c.TabNew(context.Background(), "sp1", "tab", "/tmp/x", []string{"zsh"}, "hi"); err != nil {
-		t.Fatal(err)
+	if address, err := c.TabNew(context.Background(), "sp1", "tab", "/tmp/x", []string{"zsh"}, "hi"); err != nil || address != "t9" {
+		t.Fatalf("address %q, err %v", address, err)
 	}
 	got, _ := os.ReadFile(rec)
 	want := "do\ntab.new\n--space\nsp1\n--name\ntab\n--folder\n/tmp/x\n--argv\n[\"zsh\"]\n--task\nhi\n"
@@ -242,12 +258,12 @@ func TestTabNewPinsSpaceAndRunsDo(t *testing.T) {
 		t.Fatalf("args:\n%s\nwant:\n%s", got, want)
 	}
 
-	// No local space → space.new with --tab instead of --name.
-	if err := c.TabNew(context.Background(), "", "tab", "/tmp/x", nil, ""); err != nil {
+	// No space for the project → space.new, named after the folder.
+	if _, err := c.TabNew(context.Background(), "", "tab", "/tmp/x", nil, ""); err != nil {
 		t.Fatal(err)
 	}
 	got, _ = os.ReadFile(rec)
-	want = "do\nspace.new\n--tab\ntab\n--folder\n/tmp/x\n"
+	want = "do\nspace.new\n--tab\ntab\n--name\nx\n--folder\n/tmp/x\n"
 	if string(got) != want {
 		t.Fatalf("space.new args:\n%s\nwant:\n%s", got, want)
 	}

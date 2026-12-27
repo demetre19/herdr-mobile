@@ -579,6 +579,7 @@ class RelayStore {
   private hiddenSince = 0;
   private toastId = 0;
   private pushConfigHandler: ((relayId: string) => void) | null = null;
+  private pushRejectedHandler: ((relayId: string) => void) | null = null;
   private readonly deviceCredentials = new BrowserDeviceCredentialStore(localStorage);
 
   constructor() {
@@ -719,6 +720,10 @@ class RelayStore {
 
   setPushConfigHandler(handler: ((relayId: string) => void) | null): void {
     this.pushConfigHandler = handler;
+  }
+
+  setPushRejectedHandler(handler: ((relayId: string) => void) | null): void {
+    this.pushRejectedHandler = handler;
   }
 
   addRelay(input: Partial<RelayConfig>): void {
@@ -1412,6 +1417,7 @@ class RelayStore {
     if (message.type === 'push_subscribed' && connection) {
       connection.pushStatus = message.ok ? 'subscribed' : 'failed';
       this.emitConnections();
+      if (!message.ok) this.pushRejectedHandler?.(relayId);
       return;
     }
     if (message.type === 'push_unsubscribed' && connection && message.ok) {
@@ -2574,10 +2580,13 @@ class RelayStore {
     const match = (agent: Agent): boolean => {
       if (agent.relay_id !== relayId) return false;
       if (identity.rawPaneId && agent.raw_pane_id === identity.rawPaneId) return true;
+      if (identity.rawPaneId?.startsWith('hc:')) return false;
       if (!identity.name || ![agent.name, agent.tab_label].includes(identity.name)) return false;
       return !identity.cwd || !agent.cwd || agent.cwd === identity.cwd;
     };
-    const current = this.agentsValue.find(match);
+    // An App launch reports its exact pane, which appears in that lane only.
+    const inApp = Boolean(identity.rawPaneId?.startsWith('hc:'));
+    const current = (inApp ? this.hcAgentsValue : this.agentsValue).find(match);
     if (current) return Promise.resolve(current);
 
     this.requestAgents();
@@ -2594,7 +2603,7 @@ class RelayStore {
         cleanup.stop?.();
         resolve(agent);
       };
-      cleanup.stop = this.agents.subscribe((agents) => {
+      cleanup.stop = (inApp ? this.hcAgents : this.agents).subscribe((agents) => {
         const agent = agents.find(match);
         if (agent) finish(agent);
       });

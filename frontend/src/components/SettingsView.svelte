@@ -978,7 +978,7 @@
     deliveryEnabled={$pushPreferences.optedIn}
     onpolicychange={({ relay_id, policy }) => sendPushPolicy(relay_id, policy)}
     ontoggle={() => toggleNotifications()}
-    ontest={(request) => { sendTargetedPushTest(request); }}
+    ontest={(request) => { void sendTargetedPushTest(request); }}
   />
 
   <Card>
