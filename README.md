@@ -163,8 +163,16 @@ Everything upstream does, plus:
   top of the home screen so the threads you care about never scroll away.
 - **Pinned workspaces** — pin whole workspaces to the top as well; pinned
   groups keep their own ordering.
-- **Drag-to-rearrange workspaces** — grab the handle on any workspace card
-  and drop it where you want it; the order persists per device.
+- **Drag-to-rearrange** — hold a pinned item or a workspace and drag it where
+  you want it; the order persists per device.
+- **Conversation above the terminal** — scroll up and the earlier conversation
+  continues inside the terminal, even after the agent compacts and wipes its
+  screen. Available for sessions running on the relay's own computer.
+- **Launches land in the right workspace** — a new agent opens in the workspace
+  matching its folder, or a new one, and the phone goes straight to it.
+- **Quick rename** — tap a terminal's title, or hold its card, to rename it.
+- **Colour per computer** — each connected computer has its own colour, so
+  sessions are easy to tell apart.
 - **Per-relay default working directory** — set a default folder for each
   computer from Settings, or pin the current folder straight from the
   directory browser; new agents and the workspace manager start there.
